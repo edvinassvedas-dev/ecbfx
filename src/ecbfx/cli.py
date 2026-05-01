@@ -1,0 +1,490 @@
+"""
+ecbfx.cli
+==========
+Command-line interface for ECB FX rate lookup.
+
+Usage examples
+--------------
+  ecbfx USD
+  ecbfx USD 2025-01-15
+  ecbfx USD GBP CHF 2025-01-15
+  ecbfx USD GBP --from 2025-01-01 --to 2025-03-31
+  ecbfx USD --from 2025-01-01 --to 2025-01-31 --direct
+  ecbfx USD --from 2025-01-01 --to 2025-01-31 --csv > rates.csv
+  ecbfx USD --latest
+  ecbfx USD --latest --quiet
+  ecbfx USD --decimal 6
+  ecbfx USD 2025-01-13 --no-gap-fill
+  ecbfx --pairs transactions.csv --direct --csv
+  ecbfx --pairs - --direct --csv < transactions.csv
+  cat transactions.csv | ecbfx --pairs - --quiet
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import csv
+import sys
+from datetime import date
+from typing import List, Optional, Tuple
+
+def _get_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("ecbfx")
+    except Exception:
+        return "unknown"
+
+import requests
+from .api import ECBError, fetch_rates, fetch_rates_for_pairs, fetch_latest, validate_currency
+
+# ── Formatting ─────────────────────────────────────────────────────────────────
+
+# ANSI colours (suppressed when stdout is not a tty)
+def _ansi(code: str, text: str) -> str:
+    if not sys.stdout.isatty():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+DIM    = lambda t: _ansi("2",  t)
+BOLD   = lambda t: _ansi("1",  t)
+CYAN   = lambda t: _ansi("36", t)
+GREEN  = lambda t: _ansi("32", t)
+RED    = lambda t: _ansi("31", t)
+
+
+def _print_table(rows: List[dict]) -> None:
+    """Pretty-print rows as an aligned table to stdout."""
+    if not rows:
+        print(DIM("  (no data)"))
+        return
+
+    w_date = max(len(r["date"])       for r in rows)
+    w_ccy  = max(len(r["currency"])   for r in rows)
+    w_conv = max(len(r["convention"]) for r in rows)
+    w_rate = max(len(str(r["rate"]))  for r in rows)
+
+    header = (
+        f"  {BOLD('Date'): <{w_date + 10}}"
+        f"{BOLD('CCY'): <{w_ccy + 10}}"
+        f"{BOLD('Convention'): <{w_conv + 10}}"
+        f"{BOLD('Rate'):>{w_rate}}"
+    )
+    sep = "  " + DIM("─" * (w_date + w_ccy + w_conv + w_rate + 6))
+    print(header)
+    print(sep)
+
+    for r in rows:
+        print(
+            f"  {CYAN(r['date']): <{w_date + 10}}"
+            f"{r['currency']: <{w_ccy + 10}}"
+            f"{DIM(r['convention']): <{w_conv + 10}}"
+            f"{GREEN(str(r['rate'])):>{w_rate + 9}}"
+        )
+    print()
+
+
+def _print_csv(rows: List[dict]) -> None:
+    """Write rows as CSV to stdout."""
+    if not rows:
+        return
+    writer = csv.DictWriter(
+        sys.stdout,
+        fieldnames=["date", "currency", "convention", "rate"],
+        lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+
+
+def _print_quiet(rows: List[dict]) -> None:
+    """Print only the rate value(s), one per line. Ideal for scripting."""
+    for r in rows:
+        print(r["rate"])
+
+
+def _output(rows: List[dict], args: argparse.Namespace) -> None:
+    """Route to the correct output formatter."""
+    if args.quiet:
+        _print_quiet(rows)
+    elif args.csv:
+        _print_csv(rows)
+    else:
+        _print_table(rows)
+
+
+# ── Pairs input ────────────────────────────────────────────────────────────────
+
+def _read_pairs(
+    source: str,
+    date_from: Optional[date] = None,
+    date_to:   Optional[date] = None,
+) -> List[Tuple[date, str]]:
+    """
+    Read (date, currency) pairs from a file or stdin.
+
+    source   : path to a CSV/TSV file, or "-" to read from stdin
+    date_from: optional lower bound filter (inclusive)
+    date_to  : optional upper bound filter (inclusive)
+
+    Input format — one pair per line, date first, then currency code.
+    The separator can be a comma, tab, or single space.
+    A header row is detected and skipped automatically.
+    Lines starting with '#' are treated as comments and skipped.
+
+    Valid input examples
+    --------------------
+    2025-01-15,USD
+    2025-01-20,GBP
+    2025-02-03,USD
+
+    Or with a header:
+    date,currency
+    2025-01-15,USD
+    ...
+    """
+    pairs: List[Tuple[date, str]] = []
+    seen_header = False
+
+    ctx = contextlib.ExitStack()
+    if source == "-":
+        fh = sys.stdin
+    else:
+        fh = ctx.enter_context(open(source, encoding="utf-8-sig"))
+
+    with ctx:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+
+            # Detect separator: comma, tab, or space
+            if "\t" in line:
+                parts = line.split("\t", 1)
+            elif "," in line:
+                parts = line.split(",", 1)
+            else:
+                parts = line.split(None, 1)
+
+            if len(parts) < 2:
+                raise ValueError(
+                    f"Line {lineno}: expected 'date,currency', got: {line!r}"
+                )
+
+            raw_date, raw_ccy = parts[0].strip(), parts[1].strip()
+
+            # Skip a header row only if the first field is purely alphabetic
+            # (e.g. "date", "Date", "DATE"). This correctly accepts:
+            #   "date,currency"    → skip as header ✓
+            # And correctly rejects as malformed (not silently skipped):
+            #   "not-a-date,USD"   → '-' makes isalpha() False → error ✓
+            #   "2025-02-29,USD"   → digits make isalpha() False → error ✓
+            if not seen_header:
+                seen_header = True
+                if raw_date.isalpha():
+                    continue  # purely alphabetic label → header row, skip
+
+            try:
+                d = date.fromisoformat(raw_date)
+            except ValueError:
+                raise ValueError(
+                    f"Line {lineno}: {raw_date!r} is not a valid YYYY-MM-DD date."
+                )
+
+            try:
+                raw_ccy = validate_currency(raw_ccy)
+            except ECBError as exc:
+                raise ValueError(f"Line {lineno}: {exc}") from exc
+
+            # Apply optional date filters
+            if date_from and d < date_from:
+                continue
+            if date_to and d > date_to:
+                continue
+
+            pairs.append((d, raw_ccy))
+
+    if not pairs:
+        raise ValueError(
+            "No valid pairs found in input"
+            + (f" after applying date filters ({date_from} → {date_to})"
+               if date_from or date_to else "") + "."
+        )
+
+    return pairs
+
+
+# ── Argument parsing ───────────────────────────────────────────────────────────
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ecbfx",
+        description=(
+            "Fetch EUR foreign exchange rates from the ECB SDMX API.\n\n"
+            "CONVENTION\n"
+            "  Indirect (default) : foreign units per 1 EUR  e.g. 1 EUR = 1.0830 USD\n"
+            "  Direct (--direct)  : EUR per 1 foreign unit   e.g. 1 USD = 0.9234 EUR\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  ecbfx USD\n"
+            "  ecbfx USD 2025-01-15\n"
+            "  ecbfx USD GBP CHF 2025-01-15\n"
+            "  ecbfx USD GBP --from 2025-01-01 --to 2025-03-31\n"
+            "  ecbfx USD --from 2025-01-01 --to 2025-01-31 --direct\n"
+            "  ecbfx USD --from 2025-01-01 --to 2025-01-31 --csv > rates.csv\n"
+            "  ecbfx USD --latest\n"
+            "  ecbfx USD --latest --quiet\n"
+            "  ecbfx USD --decimal 6\n"
+            "  ecbfx USD 2025-01-13 --no-gap-fill\n"
+            "  ecbfx --pairs transactions.csv --direct --csv\n"
+            "  ecbfx --pairs - --direct --csv < transactions.csv\n"
+            "  cat transactions.csv | ecbfx --pairs - --quiet\n"
+        ),
+    )
+
+    # ── Mode selection (mutually exclusive) ──────────────────────────────────
+    # --pairs and positional CCY codes are mutually exclusive.
+    # --latest is a separate flag that works alongside CCY positional args.
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "currencies",
+        nargs="*",
+        metavar="CCY",
+        help="ISO 4217 currency code(s), e.g. USD GBP CHF",
+    )
+    mode.add_argument(
+        "--pairs", dest="pairs_source", default=None, metavar="FILE|-",
+        help=(
+            "Read (date, currency) pairs from FILE or stdin (-). "
+            "One pair per line: '2025-01-15,USD'. "
+            "Comma, tab, or space separators are all accepted. "
+            "An optional header row (first line starting with a non-date) "
+            "and comment lines starting with '#' are skipped automatically."
+        ),
+    )
+
+    parser.add_argument(
+        "--latest", action="store_true", default=False,
+        help="Return the most recent available rate, regardless of today's date.",
+    )
+
+    parser.add_argument(
+        "date",
+        nargs="?",
+        metavar="DATE",
+        default=None,
+        help="Single date YYYY-MM-DD (shorthand for --from DATE --to DATE)",
+    )
+    parser.add_argument(
+        "--from", dest="date_from", default=None, metavar="YYYY-MM-DD",
+        help="Start of date range (inclusive). Also filters --pairs input.",
+    )
+    parser.add_argument(
+        "--to", dest="date_to", default=None, metavar="YYYY-MM-DD",
+        help=(
+            "End of date range (inclusive). Also filters --pairs input. "
+            "Requires --from when used in range mode."
+        ),
+    )
+    parser.add_argument(
+        "--direct", action="store_true", default=False,
+        help="Return EUR per 1 foreign unit (inverted). Default: foreign units per 1 EUR.",
+    )
+    parser.add_argument(
+        "--no-gap-fill", dest="no_gap_fill", action="store_true", default=False,
+        help=(
+            "Strict mode: raise an error if a requested date has no ECB rate "
+            "(e.g. weekend or public holiday) instead of substituting the "
+            "nearest available rate."
+        ),
+    )
+    parser.add_argument(
+        "--decimal", dest="decimals", type=int, default=4, metavar="N",
+        help="Number of decimal places in the output rate (default: 4).",
+    )
+    parser.add_argument(
+        "--quiet", "-q", action="store_true", default=False,
+        help=(
+            "Print only the rate value(s), one per line. "
+            "Useful for shell scripting: $(ecbfx USD --quiet)"
+        ),
+    )
+    parser.add_argument(
+        "--csv", action="store_true", default=False,
+        help="Output as CSV instead of a formatted table.",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {_get_version()}",
+    )
+
+    return parser
+
+
+def _resolve_dates(args: argparse.Namespace):
+    """
+    Resolve the final (start, end) date pair for range mode.
+
+    Precedence:
+      1. --latest flag                   → handled separately in main()
+      2. --pairs flag                    → handled separately in main()
+      3. Positional DATE argument        → single date
+      4. --from / --to flags             → explicit range
+      5. No date arguments               → today (single date)
+    """
+    today = date.today()
+
+    # Detect if the last "currency" token is actually a date
+    # (handles: ecbfx USD GBP 2025-01-15)
+    currencies = list(args.currencies)
+    positional_date = None
+
+    if args.date:
+        positional_date = args.date
+    elif currencies:
+        last = currencies[-1]
+        try:
+            date.fromisoformat(last)
+            positional_date = last
+            currencies = currencies[:-1]
+        except ValueError:
+            pass
+
+    if not currencies:
+        raise ValueError("At least one currency code is required.")
+
+    if positional_date:
+        if args.date_from or args.date_to:
+            raise ValueError(
+                "Positional DATE and --from/--to cannot be used together."
+            )
+        d = date.fromisoformat(positional_date)
+        return currencies, d, d
+
+    start = date.fromisoformat(args.date_from) if args.date_from else today
+    end   = date.fromisoformat(args.date_to)   if args.date_to   else (
+        start if args.date_from else today
+    )
+
+    if args.date_to and not args.date_from:
+        raise ValueError(
+            "--to requires --from. "
+            "Please provide a start date, e.g. --from 2025-01-01 --to 2025-03-31"
+        )
+
+    if end < start:
+        raise ValueError("--to date must not be earlier than --from date.")
+
+    return currencies, start, end
+
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+def main(argv: List[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        # argparse calls sys.exit() on usage errors; convert to return code
+        # so callers (and tests) always get an integer back.
+        return int(exc.code) if exc.code is not None else 0
+
+    # ── Validate decimals ──────────────────────────────────────────────────────
+    if args.decimals < 0 or args.decimals > 10:
+        print(RED("Error: --decimal must be between 0 and 10."), file=sys.stderr)
+        return 2
+
+    # Shared session reuses TCP connections across all fetch calls
+    session = requests.Session()
+
+    # ── --pairs mode ───────────────────────────────────────────────────────────
+    if args.pairs_source is not None:
+        if args.latest:
+            print(RED("Error: --pairs cannot be combined with --latest."),
+                  file=sys.stderr)
+            return 2
+        date_from = date.fromisoformat(args.date_from) if args.date_from else None
+        date_to   = date.fromisoformat(args.date_to)   if args.date_to   else None
+
+        try:
+            pairs = _read_pairs(args.pairs_source, date_from, date_to)
+        except (ValueError, OSError) as exc:
+            print(RED(f"Error reading pairs: {exc}"), file=sys.stderr)
+            return 2
+
+        if not args.quiet and not args.csv and sys.stdout.isatty():
+            conv   = "direct (EUR/CCY)" if args.direct else "indirect (CCY/EUR)"
+            strict = "  ·  strict (no gap fill)" if args.no_gap_fill else ""
+            print(DIM(f"\n  ECB rates  {len(pairs)} pairs  ·  {conv}{strict}\n"))
+
+        try:
+            rows = fetch_rates_for_pairs(
+                pairs,
+                direct=args.direct,
+                decimals=args.decimals,
+                gap_fill=not args.no_gap_fill,
+                session=session,
+            )
+        except ECBError as exc:
+            print(RED(f"Error: {exc}"), file=sys.stderr)
+            return 1
+
+        _output(rows, args)
+        return 0
+
+    # ── --latest mode ──────────────────────────────────────────────────────────
+    if args.latest:
+        currencies = list(args.currencies) if args.currencies else []
+        if not currencies:
+            print(RED("Error: at least one currency code is required with --latest."),
+                  file=sys.stderr)
+            return 2
+        if args.date_from or args.date_to or args.date:
+            print(RED("Error: --latest cannot be combined with date arguments."),
+                  file=sys.stderr)
+            return 2
+        if args.no_gap_fill:
+            print(RED("Error: --latest and --no-gap-fill cannot be combined."),
+                  file=sys.stderr)
+            return 2
+        try:
+            rows = fetch_latest(currencies, direct=args.direct,
+                                decimals=args.decimals, session=session)
+        except ECBError as exc:
+            print(RED(f"Error: {exc}"), file=sys.stderr)
+            return 1
+        _output(rows, args)
+        return 0
+
+    # ── Normal date-range mode ─────────────────────────────────────────────────
+    try:
+        currencies, start, end = _resolve_dates(args)
+    except ValueError as exc:
+        print(RED(f"Error: {exc}"), file=sys.stderr)
+        return 2
+
+    if not args.quiet and not args.csv and sys.stdout.isatty():
+        label  = str(start) if start == end else f"{start} → {end}"
+        conv   = "direct (EUR/CCY)" if args.direct else "indirect (CCY/EUR)"
+        strict = "  ·  strict (no gap fill)" if args.no_gap_fill else ""
+        print(DIM(f"\n  ECB rates  {label}  ·  {conv}{strict}\n"))
+
+    try:
+        rows = fetch_rates(
+            currencies, start, end,
+            direct=args.direct,
+            decimals=args.decimals,
+            gap_fill=not args.no_gap_fill,
+            session=session,
+        )
+    except ECBError as exc:
+        print(RED(f"Error: {exc}"), file=sys.stderr)
+        return 1
+
+    _output(rows, args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

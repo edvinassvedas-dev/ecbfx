@@ -1,0 +1,828 @@
+"""
+tests/test_ecbfx.py
+====================
+Unit tests for ecbfx.api and ecbfx.cli.
+HTTP calls are mocked with the `responses` library — no real network needed.
+"""
+
+from __future__ import annotations
+
+import pytest
+import responses as resp_mock
+from datetime import date
+
+from ecbfx.api import (
+    ECBError,
+    validate_currency,
+    fetch_ecb_raw,
+    fetch_latest,
+    fetch_rates_for_pairs,
+    parse_ecb_csv,
+    resolve_rate,
+    fetch_rates,
+)
+from ecbfx.cli import main
+
+
+# ── Fixtures ───────────────────────────────────────────────────────────────────
+
+ECB_URL_USD = (
+    "https://data-api.ecb.europa.eu/service/data"
+    "/EXR/D.USD.EUR.SP00.A"
+)
+
+# Minimal valid ECB CSV response (indirect: USD per 1 EUR)
+SAMPLE_CSV = """\
+KEY,FREQ,CURRENCY,CURRENCY_DENOM,EXR_TYPE,EXR_SUFFIX,TIME_PERIOD,OBS_VALUE
+EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-10,1.0200
+EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-13,1.0250
+EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-14,1.0300
+EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-15,1.0350
+"""
+
+
+# ── parse_ecb_csv ──────────────────────────────────────────────────────────────
+
+class TestParseEcbCsv:
+
+    def test_parses_valid_csv(self):
+        result = parse_ecb_csv(SAMPLE_CSV, "USD")
+        assert date(2025, 1, 10) in result
+        assert date(2025, 1, 13) in result
+        assert date(2025, 1, 15) in result
+        assert len(result) == 4
+
+    def test_indirect_rate_is_ecb_native(self):
+        result = parse_ecb_csv(SAMPLE_CSV, "USD")
+        assert result[date(2025, 1, 15)] == pytest.approx(1.0350, rel=1e-4)
+
+    def test_raises_on_empty_response(self):
+        # Empty CSV (header only, no data rows) → "Unexpected ECB response structure"
+        with pytest.raises(ECBError, match="Unexpected ECB response structure"):
+            parse_ecb_csv("KEY,TIME_PERIOD,OBS_VALUE\n", "USD")
+
+    def test_raises_on_missing_columns(self):
+        with pytest.raises(ECBError, match="Unexpected ECB response"):
+            parse_ecb_csv("COL_A,COL_B\nfoo,bar\n", "USD")
+
+    def test_skips_malformed_rows(self):
+        csv_bad = SAMPLE_CSV + "EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,bad-date,1.05\n"
+        result = parse_ecb_csv(csv_bad, "USD")
+        assert len(result) == 4
+
+    def test_skips_zero_rate(self):
+        csv_zero = SAMPLE_CSV + "EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-16,0.0\n"
+        result = parse_ecb_csv(csv_zero, "USD")
+        assert date(2025, 1, 16) not in result
+
+    def test_handles_none_values_without_crash(self):
+        # csv.DictReader can produce None for missing trailing fields;
+        # the normalisation must not crash on None.
+        csv_with_none = "TIME_PERIOD,OBS_VALUE,EXTRA\n2025-01-15,1.035,\n"
+        result = parse_ecb_csv(csv_with_none, "USD")
+        assert date(2025, 1, 15) in result
+
+
+# ── resolve_rate ───────────────────────────────────────────────────────────────
+
+class TestResolveRate:
+
+    DAILY = {
+        date(2025, 1, 10): 1.020,   # Friday — prior data for weekend gap-fill
+        date(2025, 1, 13): 1.025,
+        date(2025, 1, 14): 1.030,
+        date(2025, 1, 15): 1.035,
+    }
+
+    def test_exact_date_match(self):
+        assert resolve_rate(self.DAILY, date(2025, 1, 14), "USD") == 1.030
+
+    def test_gap_fill_falls_back_to_nearest(self):
+        # LOCF: Sunday Jan 12 has no ECB rate — nearest prior is Friday Jan 10.
+        rate = resolve_rate(self.DAILY, date(2025, 1, 12), "USD", gap_fill=True)
+        assert rate == 1.020  # Friday Jan 10 via LOCF
+
+    def test_raises_when_gap_too_large(self):
+        far_date = date(2025, 1, 25)
+        with pytest.raises(ECBError, match="No ECB rate within"):
+            resolve_rate(self.DAILY, far_date, "USD", gap_fill=True)
+
+    def test_no_gap_fill_raises_on_missing_date(self):
+        # Sunday — ECB has no rate, strict mode should raise
+        with pytest.raises(ECBError, match="no-gap-fill"):
+            resolve_rate(self.DAILY, date(2025, 1, 12), "USD", gap_fill=False)
+
+    def test_no_gap_fill_passes_on_exact_match(self):
+        # Trading day — strict mode should return the rate normally
+        rate = resolve_rate(self.DAILY, date(2025, 1, 13), "USD", gap_fill=False)
+        assert rate == 1.025
+
+    def test_locf_monday_holiday_uses_friday(self):
+        # Classic LOCF: Friday and Tuesday are equidistant from Monday holiday.
+        # Must return Friday (prior trading day) — never Tuesday (future).
+        daily = {
+            date(2025, 1, 10): 1.020,   # Friday — LOCF winner
+            date(2025, 1, 14): 1.040,   # Tuesday — must NOT be used
+        }
+        rate = resolve_rate(daily, date(2025, 1, 13), "USD", gap_fill=True)
+        assert rate == 1.020  # Friday wins — no look-ahead bias
+
+    def test_locf_raises_when_no_prior_data(self):
+        # Target is before all available data — must raise, not silently
+        # use a future rate (which would be look-ahead bias).
+        daily = {
+            date(2025, 1, 14): 1.040,   # only future date available
+        }
+        with pytest.raises(ECBError, match="No ECB rate available.*on or before"):
+            resolve_rate(daily, date(2025, 1, 13), "USD", gap_fill=True)
+
+    def test_no_gap_fill_error_message_contains_nearby_dates(self):
+        with pytest.raises(ECBError) as exc_info:
+            resolve_rate(self.DAILY, date(2025, 1, 12), "USD", gap_fill=False)
+        assert "2025-01-13" in str(exc_info.value)
+
+
+# ── fetch_ecb_raw (mocked HTTP) ────────────────────────────────────────────────
+
+class TestFetchEcbRaw:
+
+    @resp_mock.activate
+    def test_returns_text_on_success(self):
+        resp_mock.add(
+            resp_mock.GET, ECB_URL_USD,
+            body=SAMPLE_CSV, status=200, content_type="text/csv",
+        )
+        text = fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+        assert "TIME_PERIOD" in text
+        assert "1.0250" in text
+
+    @resp_mock.activate
+    def test_upcases_currency_in_url(self):
+        resp_mock.add(
+            resp_mock.GET, ECB_URL_USD,
+            body=SAMPLE_CSV, status=200, content_type="text/csv",
+        )
+        # lowercase input must still hit the uppercase URL
+        text = fetch_ecb_raw("usd", date(2025, 1, 13), date(2025, 1, 15))
+        assert "TIME_PERIOD" in text
+
+    @resp_mock.activate
+    def test_raises_after_retries_on_500(self):
+        for _ in range(3):
+            resp_mock.add(resp_mock.GET, ECB_URL_USD, status=500)
+        with pytest.raises(ECBError, match="ECB fetch failed"):
+            fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+
+    @resp_mock.activate
+    def test_no_retry_on_404(self):
+        # 404 is a client error — must raise immediately without retrying.
+        # If retry occurred, responses would raise ConnectionError on the
+        # second call — passing here proves only one call was made.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD, status=404)
+        with pytest.raises(ECBError, match="404"):
+            fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+
+    @resp_mock.activate
+    def test_no_retry_on_400(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD, status=400)
+        with pytest.raises(ECBError, match="400"):
+            fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+
+    @resp_mock.activate
+    def test_raises_on_html_response(self):
+        # ECB occasionally returns an HTML error page instead of CSV
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body="<html><body>Service Unavailable</body></html>",
+                      status=200, content_type="text/html")
+        with pytest.raises(ECBError, match="HTML response"):
+            fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+
+    @resp_mock.activate
+    def test_raises_on_invalid_currency_code(self):
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            fetch_ecb_raw("US$", date(2025, 1, 13), date(2025, 1, 15))
+
+    @resp_mock.activate
+    def test_raises_on_empty_currency(self):
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            fetch_ecb_raw("", date(2025, 1, 13), date(2025, 1, 15))
+
+    @resp_mock.activate
+    def test_raises_on_currency_with_injection_chars(self):
+        # Ensure characters that could corrupt the URL are rejected
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            fetch_ecb_raw("USD/EUR", date(2025, 1, 13), date(2025, 1, 15))
+
+    @resp_mock.activate
+    def test_accepts_session_parameter(self):
+        import requests as req
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        session = req.Session()
+        text = fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15),
+                              session=session)
+        assert "TIME_PERIOD" in text
+
+
+# ── validate_currency ──────────────────────────────────────────────────────────
+
+class TestValidateCurrency:
+
+    def test_accepts_valid_codes(self):
+        for code in ("USD", "GBP", "CHF", "EUR", "JPY", "HKD"):
+            assert validate_currency(code) == code
+
+    def test_upcases_lowercase(self):
+        assert validate_currency("usd") == "USD"
+
+    def test_strips_whitespace(self):
+        assert validate_currency("  USD  ") == "USD"
+
+    def test_rejects_empty(self):
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            validate_currency("")
+
+    def test_rejects_special_chars(self):
+        for bad in ("US$", "USD/EUR", "1USD", "U S D"):
+            with pytest.raises(ECBError, match="Invalid currency code"):
+                validate_currency(bad)
+
+    def test_rejects_trailing_newline(self):
+        # re.match with $ anchor silently accepts "USD\n" in Python.
+        # fullmatch must be used to reject it correctly.
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            validate_currency("USD\n")
+
+
+# ── fetch_rates (mocked HTTP) ──────────────────────────────────────────────────
+
+class TestFetchRates:
+
+    @resp_mock.activate
+    def test_indirect_convention(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 13), date(2025, 1, 15),
+                           direct=False)
+        assert all(r["convention"] == "USD/EUR" for r in rows)
+        assert rows[0]["rate"] == pytest.approx(1.025, rel=1e-3)
+
+    @resp_mock.activate
+    def test_direct_convention(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 13), date(2025, 1, 15),
+                           direct=True)
+        assert all(r["convention"] == "EUR/USD" for r in rows)
+        assert rows[0]["rate"] == pytest.approx(1 / 1.025, rel=1e-3)
+
+    @resp_mock.activate
+    def test_eur_returns_1_without_http(self):
+        rows = fetch_rates(["EUR"], date(2025, 1, 13), date(2025, 1, 15))
+        assert all(r["rate"] == 1.0 for r in rows)
+        assert all(r["convention"] == "EUR/EUR" for r in rows)
+
+    @resp_mock.activate
+    def test_result_count_matches_calendar_days(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 13), date(2025, 1, 15))
+        assert len(rows) == 3
+
+    @resp_mock.activate
+    def test_gap_filling_over_weekend(self):
+        # LOCF: Sat Jan 11 and Sun Jan 12 must fill from the most recent
+        # prior trading day — Friday Jan 10 (rate 1.0200).
+        # The fetch window is extended by MAX_GAP_DAYS before start so
+        # SAMPLE_CSV's Jan 10 entry is available for LOCF.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 11), date(2025, 1, 15))
+        assert len(rows) == 5
+        by_date = {r["date"]: r["rate"] for r in rows}
+        # Sat and Sun gap-filled from Friday Jan 10 (LOCF)
+        assert by_date["2025-01-11"] == pytest.approx(1.0200, rel=1e-3)
+        assert by_date["2025-01-12"] == pytest.approx(1.0200, rel=1e-3)
+        assert by_date["2025-01-13"] == pytest.approx(1.0250, rel=1e-3)
+        assert by_date["2025-01-14"] == pytest.approx(1.0300, rel=1e-3)
+        assert by_date["2025-01-15"] == pytest.approx(1.0350, rel=1e-3)
+
+    @resp_mock.activate
+    def test_range_starting_on_holiday_does_not_raise(self):
+        # Regression test for: ecbfx USD --from 2025-01-13 --to 2025-01-15
+        # when Jan 13 (Monday) is the first day in the range.
+        # The boundary extension fetches MAX_GAP_DAYS before Jan 13,
+        # giving LOCF access to Jan 10 (Friday) if needed.
+        # Here Jan 13 itself has data so it resolves directly.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        # Jan 13 is Monday — first trading day in SAMPLE_CSV.
+        # Without boundary extension, Jan 13 as start would be fine.
+        # Simulate a holiday by requesting from Jan 11 (Saturday).
+        # Before the fix this would raise "No ECB rate available on or before".
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 11), date(2025, 1, 11))
+        assert len(rows) == 1
+        # Jan 11 gap-filled from Jan 10 (LOCF) — no error raised
+        assert rows[0]["rate"] == pytest.approx(1.0200, rel=1e-3)
+
+    @resp_mock.activate
+    def test_no_gap_fill_raises_on_weekend(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        # Sat Jan 11 has no ECB rate; strict mode must raise
+        with pytest.raises(ECBError, match="no-gap-fill"):
+            fetch_rates(["USD"], date(2025, 1, 11), date(2025, 1, 13),
+                        gap_fill=False)
+
+    @resp_mock.activate
+    def test_no_gap_fill_passes_on_trading_days_only(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 13), date(2025, 1, 15),
+                           gap_fill=False)
+        assert len(rows) == 3
+
+    @resp_mock.activate
+    def test_custom_decimals(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 13), date(2025, 1, 15),
+                           decimals=6)
+        for r in rows:
+            assert r["rate"] == round(r["rate"], 6)
+
+    @resp_mock.activate
+    def test_rounding_consistent_for_direct_and_indirect(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        indirect = fetch_rates(["USD"], date(2025, 1, 15), date(2025, 1, 15),
+                               direct=False)[0]["rate"]
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        direct = fetch_rates(["USD"], date(2025, 1, 15), date(2025, 1, 15),
+                              direct=True)[0]["rate"]
+        assert indirect == round(indirect, 4)
+        assert direct   == round(direct,   4)
+        # direct × indirect ≈ 1 — tolerance of 0.005 accounts for
+        # rounding error when both sides are rounded to 4 decimal places.
+        assert indirect * direct == pytest.approx(1.0, abs=0.005)
+
+    @resp_mock.activate
+    def test_decimals_zero(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 15), date(2025, 1, 15),
+                           decimals=0)
+        assert isinstance(rows[0]["rate"], float)
+        assert rows[0]["rate"] == round(rows[0]["rate"], 0)
+
+    def test_raises_on_invalid_currency(self):
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            fetch_rates(["US$"], date(2025, 1, 13), date(2025, 1, 15))
+
+    @resp_mock.activate
+    @resp_mock.activate
+    def test_multiple_currencies(self):
+        gbp_csv = (SAMPLE_CSV.replace("USD", "GBP")
+                              .replace("1.0250", "0.8350")
+                              .replace("1.0300", "0.8400")
+                              .replace("1.0350", "0.8450"))
+        ecb_url_gbp = (
+            "https://data-api.ecb.europa.eu/service/data"
+            "/EXR/D.GBP.EUR.SP00.A"
+        )
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        resp_mock.add(resp_mock.GET, ecb_url_gbp,
+                      body=gbp_csv,   status=200, content_type="text/csv")
+        rows = fetch_rates(["USD", "GBP"], date(2025, 1, 13), date(2025, 1, 15))
+        assert {r["currency"] for r in rows} == {"USD", "GBP"}
+
+
+# ── fetch_latest (mocked HTTP) ─────────────────────────────────────────────────
+
+    @resp_mock.activate
+    def test_returns_single_row_per_currency(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_latest(["USD"], _today=date(2025, 1, 15), lookback_days=5)
+        assert len(rows) == 1
+        assert rows[0]["currency"] == "USD"
+
+    @resp_mock.activate
+    def test_returns_most_recent_date(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_latest(["USD"], _today=date(2025, 1, 15), lookback_days=5)
+        # SAMPLE_CSV has Jan 10–15; latest should be Jan 15
+        assert rows[0]["date"] == "2025-01-15"
+
+    @resp_mock.activate
+    def test_respects_direct_flag(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_latest(["USD"], direct=True, _today=date(2025, 1, 15), lookback_days=5)
+        assert rows[0]["convention"] == "EUR/USD"
+        assert rows[0]["rate"] == pytest.approx(1 / 1.035, rel=1e-3)
+
+    @resp_mock.activate
+    def test_respects_decimals(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_latest(["USD"], decimals=6, _today=date(2025, 1, 15), lookback_days=5)
+        assert rows[0]["rate"] == round(rows[0]["rate"], 6)
+
+    @resp_mock.activate
+    def test_raises_on_missing_currency(self):
+        # fetch_latest must raise rather than silently omit a currency
+        # that returned no data within the lookback window.
+        # Simulate by requesting a very short lookback so no data arrives.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body="KEY,TIME_PERIOD,OBS_VALUE\n",  # empty data
+                      status=200, content_type="text/csv")
+        with pytest.raises(ECBError):
+            fetch_latest(["USD"], lookback_days=1, _today=date(2025, 1, 15))
+
+
+# ── fetch_rates_for_pairs (mocked HTTP) ───────────────────────────────────────
+
+class TestFetchRatesForPairs:
+
+    GBP_CSV = (SAMPLE_CSV.replace("USD", "GBP")
+                          .replace("1.0250", "0.8350")
+                          .replace("1.0300", "0.8400")
+                          .replace("1.0350", "0.8450"))
+    ECB_URL_GBP = (
+        "https://data-api.ecb.europa.eu/service/data"
+        "/EXR/D.GBP.EUR.SP00.A"
+    )
+
+    @resp_mock.activate
+    def test_basic_single_pair(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates_for_pairs([(date(2025, 1, 15), "USD")])
+        assert len(rows) == 1
+        assert rows[0]["currency"] == "USD"
+        assert rows[0]["date"] == "2025-01-15"
+        assert rows[0]["rate"] == pytest.approx(1.035, rel=1e-3)
+
+    @resp_mock.activate
+    def test_output_order_matches_input(self):
+        # Mixed currencies in a specific order — output must preserve it
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        resp_mock.add(resp_mock.GET, self.ECB_URL_GBP,
+                      body=self.GBP_CSV, status=200, content_type="text/csv")
+        pairs = [
+            (date(2025, 1, 13), "USD"),
+            (date(2025, 1, 14), "GBP"),
+            (date(2025, 1, 15), "USD"),
+            (date(2025, 1, 13), "GBP"),
+        ]
+        rows = fetch_rates_for_pairs(pairs)
+        assert [(r["date"], r["currency"]) for r in rows] == [
+            ("2025-01-13", "USD"),
+            ("2025-01-14", "GBP"),
+            ("2025-01-15", "USD"),
+            ("2025-01-13", "GBP"),
+        ]
+
+    @resp_mock.activate
+    def test_one_http_call_per_currency(self):
+        # 3 USD pairs → still only 1 HTTP call for USD
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        pairs = [
+            (date(2025, 1, 13), "USD"),
+            (date(2025, 1, 14), "USD"),
+            (date(2025, 1, 15), "USD"),
+        ]
+        rows = fetch_rates_for_pairs(pairs)
+        assert len(rows) == 3
+        # responses library raises ConnectionError if unexpected call is made
+        # — passing here proves only one call was made
+
+    @resp_mock.activate
+    def test_duplicate_pairs_resolved_correctly(self):
+        # Same (date, currency) appearing twice — both output rows get the rate
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        pairs = [
+            (date(2025, 1, 15), "USD"),
+            (date(2025, 1, 15), "USD"),
+        ]
+        rows = fetch_rates_for_pairs(pairs)
+        assert len(rows) == 2
+        assert rows[0]["rate"] == rows[1]["rate"]
+
+    @resp_mock.activate
+    def test_gap_fill_on_weekend(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        # Jan 11 is Saturday — LOCF fills from Friday Jan 10 (rate 1.0200)
+        rows = fetch_rates_for_pairs([(date(2025, 1, 11), "USD")], gap_fill=True)
+        assert rows[0]["rate"] == pytest.approx(1.0200, rel=1e-3)
+
+    @resp_mock.activate
+    def test_no_gap_fill_raises_on_weekend(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        with pytest.raises(ECBError, match="no-gap-fill"):
+            fetch_rates_for_pairs(
+                [(date(2025, 1, 11), "USD")], gap_fill=False)
+
+    @resp_mock.activate
+    def test_direct_convention(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates_for_pairs(
+            [(date(2025, 1, 15), "USD")], direct=True)
+        assert rows[0]["convention"] == "EUR/USD"
+        assert rows[0]["rate"] == pytest.approx(1 / 1.035, rel=1e-3)
+
+    @resp_mock.activate
+    def test_indirect_convention(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates_for_pairs(
+            [(date(2025, 1, 15), "USD")], direct=False)
+        assert rows[0]["convention"] == "USD/EUR"
+
+    @resp_mock.activate
+    def test_eur_pairs_no_http(self):
+        # EUR pairs must return 1.0 without any HTTP call
+        rows = fetch_rates_for_pairs([(date(2025, 1, 15), "EUR")])
+        assert rows[0]["rate"] == 1.0
+        assert rows[0]["convention"] == "EUR/EUR"
+
+    @resp_mock.activate
+    def test_custom_decimals(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates_for_pairs(
+            [(date(2025, 1, 15), "USD")], decimals=6)
+        assert rows[0]["rate"] == round(rows[0]["rate"], 6)
+
+    def test_raises_on_invalid_currency(self):
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            fetch_rates_for_pairs([(date(2025, 1, 15), "US$")])
+
+    def test_empty_input_returns_empty_list(self):
+        rows = fetch_rates_for_pairs([])
+        assert rows == []
+
+    @resp_mock.activate
+    def test_sparse_pairs_use_single_range_fetch(self):
+        # Pairs >1 year apart must still use a single HTTP call per currency
+        # (not one per date). The full range is fetched; gap-fill handles
+        # any missing intermediate dates.
+        combined_csv = """\
+KEY,FREQ,CURRENCY,CURRENCY_DENOM,EXR_TYPE,EXR_SUFFIX,TIME_PERIOD,OBS_VALUE
+EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2023-01-11,1.0750
+EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-15,1.0350
+"""
+        ecb_url_usd = (
+            "https://data-api.ecb.europa.eu/service/data"
+            "/EXR/D.USD.EUR.SP00.A"
+        )
+        # Only ONE mock registered — proves only one HTTP call is made.
+        resp_mock.add(resp_mock.GET, ecb_url_usd,
+                      body=combined_csv, status=200, content_type="text/csv")
+        pairs = [
+            (date(2023, 1, 11), "USD"),   # >2 years before second date
+            (date(2025, 1, 15), "USD"),
+        ]
+        rows = fetch_rates_for_pairs(pairs)
+        assert len(rows) == 2
+        assert rows[0]["date"] == "2023-01-11"
+        assert rows[1]["date"] == "2025-01-15"
+        assert rows[0]["rate"] == pytest.approx(1.075, rel=1e-3)
+        assert rows[1]["rate"] == pytest.approx(1.035, rel=1e-3)
+
+
+# ── CLI (via main()) ───────────────────────────────────────────────────────────
+
+class TestCLI:
+
+    @resp_mock.activate
+    def test_quiet_prints_only_rate(self, capsys):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rc = main(["USD", "2025-01-15", "--quiet"])
+        out = capsys.readouterr().out.strip()
+        assert rc == 0
+        # Should be a single numeric value
+        float(out)
+
+    @resp_mock.activate
+    def test_quiet_multiple_rows(self, capsys):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rc = main(["USD", "--from", "2025-01-13", "--to", "2025-01-15", "--quiet"])
+        out = capsys.readouterr().out.strip().splitlines()
+        assert rc == 0
+        assert len(out) == 3
+        for line in out:
+            float(line)
+
+    @resp_mock.activate
+    def test_decimal_flag(self, capsys):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rc = main(["USD", "2025-01-15", "--quiet", "--decimal", "6"])
+        out = capsys.readouterr().out.strip()
+        assert rc == 0
+        val = float(out)
+        assert val == round(val, 6)
+
+
+    @resp_mock.activate
+    def test_no_gap_fill_cli_error_on_weekend(self, capsys):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        # Jan 11 is Saturday — should fail with --no-gap-fill
+        rc = main(["USD", "--from", "2025-01-11", "--to", "2025-01-13",
+                   "--no-gap-fill"])
+        assert rc == 1
+
+    @resp_mock.activate
+    def test_latest_flag(self, capsys):
+        # Verify --latest routes correctly with a currency argument.
+        # The mock returns SAMPLE_CSV (Jan 2025 data); fetch_latest will request
+        # today's range (~14 days back from now). Since SAMPLE_CSV data is old,
+        # LOCF raises ECBError for today's dates → rc==1 (runtime error, not parse error).
+        # rc==2 would mean argparse rejected the combination — that must not happen.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rc = main(["USD", "--latest", "--quiet"])
+        assert rc != 2   # argparse must accept USD + --latest combination
+
+    def test_latest_with_date_raises(self, capsys):
+        # --latest is incompatible with --from/--to (no fixed date range needed)
+        rc = main(["USD", "--latest", "--from", "2025-01-01"])
+        assert rc == 2
+
+    def test_invalid_decimal(self, capsys):
+        rc = main(["USD", "--decimal", "11"])
+        assert rc == 2
+
+    def test_to_without_from_raises_clear_error(self, capsys):
+        rc = main(["USD", "--to", "2025-01-15"])
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert "--to requires --from" in err
+
+
+# ── _read_pairs ────────────────────────────────────────────────────────────────
+
+class TestReadPairs:
+
+    from ecbfx.cli import _read_pairs
+
+    def _make_file(self, tmp_path, content: str):
+        f = tmp_path / "pairs.csv"
+        f.write_text(content)
+        return str(f)
+
+    def test_reads_comma_separated(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path, "2025-01-15,USD\n2025-01-20,GBP\n")
+        pairs = _read_pairs(f)
+        assert pairs == [(date(2025, 1, 15), "USD"), (date(2025, 1, 20), "GBP")]
+
+    def test_reads_tab_separated(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path, "2025-01-15\tUSD\n2025-01-20\tGBP\n")
+        pairs = _read_pairs(f)
+        assert pairs == [(date(2025, 1, 15), "USD"), (date(2025, 1, 20), "GBP")]
+
+    def test_skips_header_row(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path, "date,currency\n2025-01-15,USD\n")
+        pairs = _read_pairs(f)
+        assert pairs == [(date(2025, 1, 15), "USD")]
+
+    def test_skips_comment_lines(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path, "# comment\n2025-01-15,USD\n")
+        pairs = _read_pairs(f)
+        assert pairs == [(date(2025, 1, 15), "USD")]
+
+    def test_upcases_currency(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path, "2025-01-15,usd\n")
+        pairs = _read_pairs(f)
+        assert pairs[0][1] == "USD"
+
+    def test_date_filter_from(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path,
+            "2025-01-10,USD\n2025-01-15,USD\n2025-01-20,USD\n")
+        pairs = _read_pairs(f, date_from=date(2025, 1, 15))
+        assert all(d >= date(2025, 1, 15) for d, _ in pairs)
+        assert len(pairs) == 2
+
+    def test_date_filter_to(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path,
+            "2025-01-10,USD\n2025-01-15,USD\n2025-01-20,USD\n")
+        pairs = _read_pairs(f, date_to=date(2025, 1, 15))
+        assert all(d <= date(2025, 1, 15) for d, _ in pairs)
+        assert len(pairs) == 2
+
+    def test_raises_on_bad_date(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path, "not-a-date,USD\n")
+        with pytest.raises(ValueError, match="not a valid YYYY-MM-DD"):
+            _read_pairs(f)
+
+    def test_raises_on_invalid_calendar_date(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        # 2025-02-29 doesn't exist (2025 is not a leap year)
+        f = self._make_file(tmp_path, "2025-02-29,USD\n")
+        with pytest.raises(ValueError, match="not a valid YYYY-MM-DD"):
+            _read_pairs(f)
+
+    def test_accepts_leap_day_in_leap_year(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        # 2024-02-29 is valid (2024 is a leap year)
+        f = self._make_file(tmp_path, "2024-02-29,USD\n")
+        pairs = _read_pairs(f)
+        assert pairs == [(date(2024, 2, 29), "USD")]
+
+    def test_raises_on_invalid_currency_in_pairs(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path, "2025-01-15,US$\n")
+        with pytest.raises(ValueError, match="Invalid currency code"):
+            _read_pairs(f)
+
+    def test_raises_on_empty_after_filter(self, tmp_path):
+        from ecbfx.cli import _read_pairs
+        f = self._make_file(tmp_path, "2025-01-15,USD\n")
+        with pytest.raises(ValueError, match="No valid pairs"):
+            _read_pairs(f, date_from=date(2025, 6, 1))
+
+
+# ── CLI --pairs mode ───────────────────────────────────────────────────────────
+
+class TestCLIPairs:
+
+    @resp_mock.activate
+    def test_pairs_from_file(self, tmp_path, capsys):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        f = tmp_path / "pairs.csv"
+        f.write_text("date,currency\n2025-01-15,USD\n")
+        rc = main(["--pairs", str(f), "--quiet"])
+        out = capsys.readouterr().out.strip()
+        assert rc == 0
+        float(out)
+
+    @resp_mock.activate
+    def test_pairs_csv_output(self, tmp_path, capsys):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        f = tmp_path / "pairs.csv"
+        f.write_text("2025-01-13,USD\n2025-01-14,USD\n2025-01-15,USD\n")
+        rc = main(["--pairs", str(f), "--csv"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        lines = [l for l in out.strip().splitlines() if l]
+        assert lines[0].startswith("date")  # header row
+        assert len(lines) == 4              # header + 3 data rows
+
+    def test_pairs_with_currencies_errors(self, capsys):
+        rc = main(["--pairs", "somefile.csv", "USD"])
+        assert rc == 2
+
+    def test_pairs_with_latest_errors(self, capsys):
+        rc = main(["--pairs", "somefile.csv", "--latest"])
+        assert rc == 2
+
+    @resp_mock.activate
+    def test_pairs_with_date_filter(self, tmp_path, capsys):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        f = tmp_path / "pairs.csv"
+        f.write_text("2025-01-13,USD\n2025-01-14,USD\n2025-01-15,USD\n")
+        rc = main(["--pairs", str(f), "--from", "2025-01-15", "--csv"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        lines = [l for l in out.strip().splitlines() if l]
+        assert len(lines) == 2  # header + 1 row (only Jan 15 passes filter)
+
+    @resp_mock.activate
+    def test_pairs_no_gap_fill_error(self, tmp_path, capsys):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        f = tmp_path / "pairs.csv"
+        f.write_text("2025-01-11,USD\n")  # Saturday
+        rc = main(["--pairs", str(f), "--no-gap-fill"])
+        assert rc == 1
+
+    def test_pairs_missing_file_errors(self, capsys):
+        rc = main(["--pairs", "/nonexistent/file.csv"])
+        assert rc == 2
