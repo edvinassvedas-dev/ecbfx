@@ -40,6 +40,7 @@ dev = [
     "pytest>=7",
     "pytest-cov",
     "responses",       # HTTP mocking for tests
+    "ruff",            # linter — see [tool.ruff] below
 ]
 
 [project.scripts]
@@ -56,3 +57,18 @@ packages = ["src/ecbfx"]
 [tool.pytest.ini_options]
 testpaths    = ["tests"]
 addopts      = "-v --tb=short"
+
+[tool.ruff]
+# 88 is Black's default; this code is written to roughly 95, so the default
+# would report ~9 pure-formatting hits that say nothing about correctness.
+line-length = 100
+
+[tool.ruff.lint]
+# Bug-shaped rules only. The `UP`/`I` families were deliberately left out —
+# they would flag ~37 "use `list` instead of `List`" style rewrites, and
+# requires-python is >=3.9 where the typing imports are still needed.
+select = ["E", "F", "B"]
+ignore = [
+    "E731",  # the DIM/BOLD/CYAN/... colour helpers read better as an aligned
+             # block of lambdas than as six separate defs
+]
