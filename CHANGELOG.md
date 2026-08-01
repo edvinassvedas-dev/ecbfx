@@ -1,6 +1,8 @@
 # Changelog
 
 ## 0.2.1 — unreleased
+- Added: Python 3.14 to the supported-version classifiers, and CI now runs the
+  suite on every advertised version (3.9-3.14) rather than none of them
 - Fixed: `--pairs` with a malformed `--from`/`--to` crashed with an uncaught
   traceback instead of reporting a usage error
 - Changed: dates must be written `YYYY-MM-DD` everywhere. Python 3.11 widened
