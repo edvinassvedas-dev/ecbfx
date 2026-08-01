@@ -3,21 +3,8 @@ ecbfx.cli
 ==========
 Command-line interface for ECB FX rate lookup.
 
-Usage examples
---------------
-  ecbfx USD
-  ecbfx USD 2025-01-15
-  ecbfx USD GBP CHF 2025-01-15
-  ecbfx USD GBP --from 2025-01-01 --to 2025-03-31
-  ecbfx USD --from 2025-01-01 --to 2025-01-31 --direct
-  ecbfx USD --from 2025-01-01 --to 2025-01-31 --csv > rates.csv
-  ecbfx USD --latest
-  ecbfx USD --latest --quiet
-  ecbfx USD --decimal 6
-  ecbfx USD 2025-01-13 --no-gap-fill
-  ecbfx --pairs transactions.csv --direct --csv
-  ecbfx --pairs - --direct --csv < transactions.csv
-  cat transactions.csv | ecbfx --pairs - --quiet
+Usage examples live in the parser's epilog, which is what `ecbfx --help` prints —
+keeping a second copy here only guarantees the two drift apart.
 """
 
 from __future__ import annotations
@@ -86,10 +73,9 @@ def _print_table(rows: List[dict]) -> None:
 
     def _row(values, colours) -> str:
         # Pad first, colour second. ANSI escapes occupy no width on screen but
-        # do count against an f-string field width, so padding an already
-        # coloured string aligns nothing — and the overhead is not even
-        # constant (BOLD/DIM 8 chars, CYAN/GREEN 9, non-tty 0), which is why
-        # the old +10/+9/+6 constants could never all be right at once.
+        # do count against an f-string field width, and the overhead varies by
+        # code (BOLD/DIM 8, CYAN/GREEN 9, non-tty 0), so padding an
+        # already-coloured string cannot align.
         painted = []
         for i, (text, width) in enumerate(zip(values, widths)):
             last = i == len(widths) - 1
@@ -150,21 +136,9 @@ def _read_pairs(
     date_from: optional lower bound filter (inclusive)
     date_to  : optional upper bound filter (inclusive)
 
-    Input format — one pair per line, date first, then currency code.
-    The separator can be a comma, tab, or single space.
-    A header row is detected and skipped automatically.
-    Lines starting with '#' are treated as comments and skipped.
-
-    Valid input examples
-    --------------------
-    2025-01-15,USD
-    2025-01-20,GBP
-    2025-02-03,USD
-
-    Or with a header:
-    date,currency
-    2025-01-15,USD
-    ...
+    One pair per line, date first: "2025-01-15,USD". The separator may be a
+    comma, tab or single space. An all-alphabetic first field is treated as a
+    header row and skipped; lines starting with '#' are comments.
     """
     pairs: List[Tuple[date, str]] = []
     seen_header = False
@@ -300,11 +274,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Return the most recent available rate, regardless of today's date.",
     )
 
-    # There is deliberately no `date` positional. `currencies` uses nargs="*",
-    # which consumes every positional including a trailing date, so a second
-    # positional could never receive a value — args.date was always None, and
-    # the --latest guard that tested it never fired. _split_trailing_date()
-    # recovers the date from the tail of `currencies` instead.
+    # Do not add a `date` positional: `currencies` uses nargs="*" and consumes
+    # every positional, so a second one can never receive a value.
+    # _split_trailing_date() recovers a trailing date from the tail instead.
     parser.add_argument(
         "--from", dest="date_from", default=None, metavar="YYYY-MM-DD",
         help="Start of date range (inclusive). Also filters --pairs input.",

@@ -82,9 +82,7 @@ _CCY_RE = re.compile(r"[A-Z]{3}")
 def validate_currency(currency: str) -> str:
     """
     Normalise and validate a currency code.
-    Accepts exactly three ASCII letters — every ISO 4217 code is three letters,
-    and the previous 2–4 range let through `US`, `AB`, `USDD` and `EURR`, none
-    of which the ECB can serve.
+    Accepts exactly three ASCII letters — every ISO 4217 code is three letters.
     Raises ECBError for anything that would corrupt the ECB URL.
 
     Uses re.fullmatch (not re.match) so a trailing newline such as
@@ -148,11 +146,9 @@ def fetch_ecb_raw(
             content_type = resp.headers.get("Content-Type", "")
             body_start   = resp.text.lstrip()[:15].lower()
             if "html" in content_type.lower() or body_start.startswith(("<html", "<!doctype")):
-                # Retryable. An HTML body with 200 OK is a gateway or maintenance
-                # page, which is transient — so record it and fall through to the
-                # backoff path rather than raising. Raising here (as this used to)
-                # escaped both handlers below, so the message promising the API
-                # "may be temporarily unavailable" was never followed by a retry.
+                # An HTML body with 200 OK is a gateway or maintenance page, so
+                # it is transient. Record it and fall through to the backoff path
+                # below — raising here would escape both handlers.
                 last_err = ECBError(
                     f"ECB returned an HTML response instead of CSV for {currency}"
                 )
@@ -202,10 +198,8 @@ def parse_ecb_csv(text: str, currency: str) -> Dict[date, float]:
 
     # Normalise header names — ECB occasionally adds whitespace;
     # guard against None values that csv.DictReader can produce for missing fields.
-    # The BOM is stripped before whitespace because str.strip() does not remove
-    # U+FEFF: a BOM'd response would otherwise leave the first header as
-    # "\ufeffKEY" and, when TIME_PERIOD is the leading column, fail the
-    # structure check below on a payload that is perfectly valid.
+    # str.strip() does not remove U+FEFF, so the BOM must come off separately
+    # or it stays glued to the first header name.
     rows = [
         {k.lstrip("\ufeff").strip(): (v.strip() if v is not None else "")
          for k, v in row.items()}
@@ -323,19 +317,11 @@ def _apply_convention(indirect: float, direct: bool, decimals: int) -> float:
     """
     Round a stored rate for output, inverting it first when `direct` is set.
 
-    This is the only place rounding and inversion happen — rates are held at
-    full float precision everywhere else (see parse_ecb_csv and resolve_rate).
-    Both fetch_rates and fetch_rates_for_pairs route through here so the two
-    cannot drift apart.
-
     When inverting, `decimals` is a floor on *significant digits* rather than a
-    literal count of decimal places. A plain round(1 / 1502.5, 4) yields 0.0007,
-    a 5.2% error, because a direct KRW rate has no significant digits above the
-    fourth decimal place at all. Extending the precision by the magnitude of the
-    indirect rate keeps exactly `decimals` significant digits.
-
-    Rates below 10 are unaffected: floor(log10(indirect)) is 0 there, so the
-    output is identical to the unextended form.
+    count of decimal places: round(1 / 1502.5, 4) is 0.0007, a 5.2% error,
+    because a direct KRW rate has no significant digits above the fourth
+    decimal place. Extending by the magnitude of the indirect rate keeps
+    exactly `decimals` of them.
     """
     if not direct:
         return round(indirect, decimals)
@@ -366,42 +352,29 @@ def fetch_rates(
     start, end : inclusive date range
     direct     : if True, return EUR per 1 foreign unit (inverted);
                  if False (default), return foreign units per 1 EUR (ECB native)
-    decimals   : decimal places to round the output rate to (default 4).
-                 With direct=True this is a floor on *significant* digits, not
-                 a literal decimal count: precision is extended by the magnitude
-                 of the ECB rate, so an inverted high-ratio rate (JPY, HUF, KRW)
-                 keeps `decimals` significant digits instead of collapsing.
-                 decimals=0 disables the extension. Rates below 10 are
-                 unaffected either way.
+    decimals   : rounding applied to the output rate. With direct=True this is
+                 a floor on *significant* digits, not decimal places — see
+                 _apply_convention. decimals=0 disables that.
     gap_fill   : if False, raise ECBError on weekends/holidays instead of
                  substituting the nearest available rate
-    timeout    : HTTP request timeout in seconds, forwarded to fetch_ecb_raw
-                 (default 30)
+    timeout    : HTTP request timeout in seconds, per attempt
 
     Returns
     -------
-    List of dicts: {date, currency, rate, convention}
-    convention is "EUR/CCY" (direct) or "CCY/EUR" (indirect).
+    List of dicts: {date, currency, rate, convention}, where convention is
+    "EUR/CCY" (direct) or "CCY/EUR" (indirect).
 
-    **Sorted by (date, currency)** — not by the order `currencies` was given in.
-    fetch_rates_for_pairs differs here: it preserves input order. Duplicate
-    currencies are collapsed, so ["USD", "usd"] yields one row per date.
+    **Sorted by (date, currency)**, not by the order `currencies` was given in —
+    fetch_rates_for_pairs differs, preserving input order. Duplicate currencies
+    are collapsed, so ["USD", "usd"] yields one row per date.
 
-    Raises ECBError if start is after end — checked before any HTTP request,
-    because an inverted range otherwise burns a fetch and then returns an empty
-    list, which reads as "no data for this range" rather than "bad arguments".
+    **All-or-nothing across currencies.** A malformed code raises before any
+    request. A well-formed code the ECB will not serve raises mid-loop: rows
+    already fetched are discarded and later currencies are never requested, so
+    the cost of a failed call depends on argument order. Call once per currency
+    if you need per-currency isolation.
 
-    **All-or-nothing across currencies.** Currency codes are format-checked up
-    front, so a malformed one costs no HTTP request at all. Availability cannot
-    be checked without asking, so a well-formed code the ECB will not serve is
-    discovered mid-loop: ECBError propagates immediately and any rows already
-    fetched are discarded. Currencies listed after the failure are never
-    requested, which makes the cost of a failed call depend on argument order.
-
-    This is deliberate, and matches fetch_latest: returning partial results
-    would hand callers a quietly incomplete dataset, which for rates feeding a
-    ledger is worse than an error. Callers wanting per-currency isolation should
-    call fetch_rates once per currency and handle each ECBError themselves.
+    Raises ECBError if start is after end, before any request.
     """
     if start > end:
         raise ECBError(
@@ -411,9 +384,8 @@ def fetch_rates(
     results = []
 
     # Deduplicate after normalising, so ["usd", " USD "] is one currency and one
-    # HTTP call. dict preserves insertion order, so first-seen order is kept —
-    # it only affects fetch order, since the output is sorted before returning.
-    # fetch_rates_for_pairs has always deduplicated; the two now agree.
+    # HTTP call. dict preserves insertion order; that only affects fetch order,
+    # since the output is sorted before returning.
     unique_currencies = list(dict.fromkeys(
         validate_currency(c) for c in currencies
     ))
@@ -477,15 +449,11 @@ def fetch_latest(
     Return the most recent available ECB rate for each currency.
 
     Fetches the past `lookback_days` calendar days and returns only the row
-    with the latest date. The widest gap between ECB publication days is 5
-    calendar days (see MAX_GAP_DAYS), so the 14-day default clears it with room
-    to spare even when a request lands mid-holiday.
+    with the latest date. The default clears the widest ECB publication gap
+    (MAX_GAP_DAYS) several times over.
 
-    With direct=True, `decimals` is a floor on significant digits rather than a
-    literal decimal count — see _apply_convention.
-
-    _today is an optional override for the current date, used in tests to
-    avoid depending on the real system clock.
+    With direct=True, `decimals` is a floor on significant digits — see
+    _apply_convention. `_today` overrides the clock, for tests.
     """
     today = _today if _today is not None else date.today()
     start = today - timedelta(days=lookback_days)
@@ -505,9 +473,8 @@ def fetch_latest(
     # give callers incomplete data without any indication something went wrong.
     results = []
     for c in currencies:
-        # Must match how fetch_rates keyed these rows. validate_currency also
-        # strips spaces, so " usd " → "USD"; a plain .upper() would look up
-        # " USD ", miss, and raise the misleading "not supported by ECB" below.
+        # Must match how fetch_rates keyed these rows: validate_currency strips
+        # spaces as well as upcasing, so " usd " is keyed as "USD".
         key = validate_currency(c)
         if key not in latest:
             raise ECBError(
@@ -544,24 +511,19 @@ def fetch_rates_for_pairs(
                e.g. [(date(2025,1,15), "USD"), (date(2025,1,20), "GBP")]
     direct   : if True, return EUR per 1 foreign unit (inverted);
                if False (default), return foreign units per 1 EUR (ECB native)
-    decimals : decimal places to round the output rate to (default 4). With
-               direct=True this is a floor on *significant* digits — see
-               _apply_convention. decimals=0 disables the extension.
+    decimals : rounding applied to the output rate. With direct=True this is
+               a floor on *significant* digits — see _apply_convention.
     gap_fill : if False, raise ECBError on weekends/holidays instead of
                substituting the nearest available rate
-    timeout  : HTTP request timeout in seconds, forwarded to fetch_ecb_raw
-               (default 30)
+    timeout  : HTTP request timeout in seconds, per attempt
 
     Returns
     -------
     List of dicts: {date, currency, rate, convention}
 
     **Ordered to match the input pairs list**, including repeats — one output
-    row per input pair, even where two pairs are identical. fetch_rates differs
-    here: it sorts by (date, currency).
-
-    There is no start > end guard here, unlike fetch_rates: the window is
-    derived as min(dates) → max(dates), so it cannot be inverted.
+    row per input pair, even where two are identical. fetch_rates differs,
+    sorting by (date, currency).
     """
     if not pairs:
         return []
