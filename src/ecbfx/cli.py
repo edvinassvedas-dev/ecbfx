@@ -254,6 +254,13 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "currencies",
         nargs="*",
+        # `default` is load-bearing, not cosmetic. Python 3.9's argparse marks a
+        # nargs="*" positional as required when no default is given, and a
+        # required argument cannot sit in a mutually-exclusive group — so
+        # omitting this raises ValueError at parser construction, breaking every
+        # CLI invocation on 3.9. Later versions dropped that rule, which is why
+        # it only shows up at the bottom of the supported range.
+        default=[],
         metavar="CCY",
         help="ISO 4217 currency code(s), e.g. USD GBP CHF",
     )

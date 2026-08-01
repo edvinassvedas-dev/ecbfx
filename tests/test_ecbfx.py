@@ -1304,6 +1304,18 @@ class TestCLI:
         assert "[DATE]" in out
         assert "--timeout N" in out
 
+    def test_currencies_positional_declares_a_default(self):
+        # Load-bearing on Python 3.9 only: its argparse marks a nargs="*"
+        # positional as required unless a default is given, and a required
+        # argument cannot sit in a mutually exclusive group — so without the
+        # default, _build_parser() raises ValueError and *every* CLI invocation
+        # fails. Later versions dropped that rule, so the symptom is
+        # unreproducible here; assert the property that prevents it instead.
+        action = next(a for a in _build_parser()._actions
+                      if a.dest == "currencies")
+        assert action.default == []
+        assert not action.required
+
     def test_parser_has_no_dead_date_attribute(self):
         args = _build_parser().parse_args(["USD", "2025-01-15"])
         assert not hasattr(args, "date")

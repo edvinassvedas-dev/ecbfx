@@ -1,6 +1,11 @@
 # Changelog
 
 ## 0.2.1 — unreleased
+- Fixed: **the CLI did not work at all on Python 3.9.** Its argparse marks a
+  `nargs="*"` positional as required unless a default is given, and a required
+  argument cannot sit in a mutually exclusive group, so building the parser raised
+  `ValueError` before any command could run. 0.2.0 advertised 3.9 support and
+  never had it
 - Added: Python 3.14 to the supported-version classifiers, and CI now runs the
   suite on every advertised version (3.9-3.14) rather than none of them
 - Fixed: `--pairs` with a malformed `--from`/`--to` crashed with an uncaught
