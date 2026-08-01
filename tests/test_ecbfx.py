@@ -44,6 +44,12 @@ ECB_URL_KRW = (
     "https://data-api.ecb.europa.eu/service/data"
     "/EXR/D.KRW.EUR.SP00.A"
 )
+# Well-formed but not served by the ECB — the "unavailable" case, as distinct
+# from a malformed code, which fails format validation before any request.
+ECB_URL_XXX = (
+    "https://data-api.ecb.europa.eu/service/data"
+    "/EXR/D.XXX.EUR.SP00.A"
+)
 
 # Minimal valid ECB CSV response (indirect: USD per 1 EUR)
 SAMPLE_CSV = """\
@@ -648,6 +654,40 @@ class TestFetchRates:
         assert rows[0]["rate"] == 0.0
 
     @resp_mock.activate
+    def test_one_unavailable_currency_discards_the_whole_batch(self):
+        # All-or-nothing. A partial result would hand the caller a quietly
+        # incomplete dataset, which for rates feeding a ledger is worse than an
+        # error — the same reasoning fetch_latest already applies.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        resp_mock.add(resp_mock.GET, ECB_URL_XXX, status=404)
+        with pytest.raises(ECBError, match="404"):
+            fetch_rates(["USD", "XXX"], date(2025, 1, 15), date(2025, 1, 15))
+
+    @resp_mock.activate
+    def test_currencies_after_the_failure_are_never_requested(self):
+        # Documented consequence of failing fast: the cost of a failed call
+        # depends on argument order. Pinned so that changing it later is a
+        # deliberate contract change rather than an accident.
+        resp_mock.add(resp_mock.GET, ECB_URL_XXX, status=404)
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        with pytest.raises(ECBError, match="404"):
+            fetch_rates(["XXX", "USD"], date(2025, 1, 15), date(2025, 1, 15))
+        assert len(resp_mock.calls) == 1      # USD never attempted
+
+    @resp_mock.activate
+    def test_malformed_currency_costs_no_http_request(self):
+        # Format is checked before the fetch loop, so this fails for free —
+        # unlike an unavailable-but-well-formed code, which cannot be known
+        # without asking the ECB.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            fetch_rates(["USD", "XX"], date(2025, 1, 15), date(2025, 1, 15))
+        assert len(resp_mock.calls) == 0
+
+    @resp_mock.activate
     def test_inverted_range_raises_before_any_http(self):
         # Previously this burned a fetch and returned [] — indistinguishable
         # from "no data for this range" rather than "you passed bad arguments".
@@ -916,6 +956,37 @@ class TestFetchRatesForPairs:
             [(date(2025, 1, 15), "USD")], direct=True)
         assert rows[0]["convention"] == "EUR/USD"
         assert rows[0]["rate"] == pytest.approx(1 / 1.035, rel=1e-3)
+
+    @resp_mock.activate
+    def test_direct_and_no_gap_fill_together(self):
+        # Both flags are exercised alone above; this pins them interacting.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates_for_pairs(
+            [(date(2025, 1, 15), "USD")], direct=True, gap_fill=False)
+        assert rows[0]["convention"] == "EUR/USD"
+        assert rows[0]["rate"] == pytest.approx(1 / 1.035, rel=1e-3)
+
+    @resp_mock.activate
+    def test_no_gap_fill_wins_over_direct(self):
+        # Strict mode must still raise on a non-trading day when inverting — a
+        # caller who asked for no substitutes must not receive an inverted one.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        with pytest.raises(ECBError, match="no-gap-fill"):
+            fetch_rates_for_pairs(
+                [(date(2025, 1, 11), "USD")], direct=True, gap_fill=False)
+
+    @resp_mock.activate
+    def test_high_ratio_direct_matches_fetch_rates(self):
+        # _apply_convention has two call sites and they drifted before. This is
+        # the pairs-side equivalent of the fetch_rates KRW assertion.
+        resp_mock.add(resp_mock.GET, ECB_URL_KRW,
+                      body=KRW_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates_for_pairs(
+            [(date(2025, 1, 15), "KRW")], direct=True, gap_fill=False)
+        assert rows[0]["rate"] == 0.0006656
+        assert rows[0]["rate"] != 0.0007
 
     @resp_mock.activate
     def test_indirect_convention(self):

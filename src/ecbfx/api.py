@@ -390,6 +390,18 @@ def fetch_rates(
     Raises ECBError if start is after end — checked before any HTTP request,
     because an inverted range otherwise burns a fetch and then returns an empty
     list, which reads as "no data for this range" rather than "bad arguments".
+
+    **All-or-nothing across currencies.** Currency codes are format-checked up
+    front, so a malformed one costs no HTTP request at all. Availability cannot
+    be checked without asking, so a well-formed code the ECB will not serve is
+    discovered mid-loop: ECBError propagates immediately and any rows already
+    fetched are discarded. Currencies listed after the failure are never
+    requested, which makes the cost of a failed call depend on argument order.
+
+    This is deliberate, and matches fetch_latest: returning partial results
+    would hand callers a quietly incomplete dataset, which for rates feeding a
+    ledger is worse than an error. Callers wanting per-currency isolation should
+    call fetch_rates once per currency and handle each ECBError themselves.
     """
     if start > end:
         raise ECBError(
