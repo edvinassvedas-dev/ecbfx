@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import re
 import sys
 from datetime import date
 from typing import List, Optional, Tuple
@@ -182,11 +183,9 @@ def _read_pairs(
                     continue  # purely alphabetic label → header row, skip
 
             try:
-                d = date.fromisoformat(raw_date)
+                d = _parse_date(raw_date)
             except ValueError as exc:
-                raise ValueError(
-                    f"Line {lineno}: {raw_date!r} is not a valid YYYY-MM-DD date."
-                ) from exc
+                raise ValueError(f"Line {lineno}: {exc}") from exc
 
             try:
                 raw_ccy = validate_currency(raw_ccy)
@@ -329,7 +328,17 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# date.fromisoformat was widened in 3.11 and now also accepts "20250115" and
+# ISO week dates like "2025-W03-1". Against requires-python = ">=3.9" that means
+# the same input parses differently depending on the interpreter, and a week date
+# silently resolves to a day nobody named. Gate on the shape first so every
+# supported version behaves identically.
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 def _is_iso_date(token: str) -> bool:
+    if not _ISO_DATE_RE.fullmatch(token):
+        return False
     try:
         date.fromisoformat(token)
     except ValueError:
@@ -349,14 +358,16 @@ def _is_date_attempt(token: str) -> bool:
 
 def _parse_date(token: str, flag: Optional[str] = None) -> date:
     """Parse YYYY-MM-DD, raising a ValueError that main() routes to exit 2."""
-    try:
-        return date.fromisoformat(token)
-    except ValueError:
-        where = f" for {flag}" if flag else ""
-        raise ValueError(
-            f"{token!r} is not a valid date{where}. "
-            "Expected YYYY-MM-DD, e.g. 2025-01-15."
-        ) from None
+    if _ISO_DATE_RE.fullmatch(token):
+        try:
+            return date.fromisoformat(token)
+        except ValueError:
+            pass
+    where = f" for {flag}" if flag else ""
+    raise ValueError(
+        f"{token!r} is not a valid date{where}. "
+        "Expected YYYY-MM-DD, e.g. 2025-01-15."
+    )
 
 
 def _split_trailing_date(currencies: List[str]) -> Tuple[List[str], Optional[str]]:
@@ -465,8 +476,14 @@ def main(argv: List[str] | None = None) -> int:
                 print(RED("Error: --pairs cannot be combined with --latest."),
                       file=sys.stderr)
                 return 2
-            date_from = date.fromisoformat(args.date_from) if args.date_from else None
-            date_to   = date.fromisoformat(args.date_to)   if args.date_to   else None
+            # Parsed under a guard: these used to run bare, so a malformed
+            # --from escaped main() as an uncaught ValueError traceback.
+            try:
+                date_from = _parse_date(args.date_from, "--from") if args.date_from else None
+                date_to   = _parse_date(args.date_to, "--to")     if args.date_to   else None
+            except ValueError as exc:
+                print(RED(f"Error: {exc}"), file=sys.stderr)
+                return 2
 
             try:
                 pairs = _read_pairs(args.pairs_source, date_from, date_to)

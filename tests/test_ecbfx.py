@@ -1241,11 +1241,8 @@ class TestCLI:
         assert rc == expected_rc
         assert closed, "requests.Session was never closed"
 
-    # "20250115" is deliberately absent: fromisoformat accepts it on 3.11+, so
-    # it is a *valid* date here, not a malformed one. Rejecting it belongs to
-    # the cross-version shape check (TODO item 25), not to this fix.
-    @pytest.mark.parametrize("bad", ["2025/01/15", "15-01-2025",
-                                     "2025-02-30", "2025-13-45"])
+    @pytest.mark.parametrize("bad", ["2025/01/15", "15-01-2025", "2025-02-30",
+                                     "2025-13-45", "20250115", "2025-W03-1"])
     def test_malformed_date_is_a_usage_error(self, bad, capsys):
         # A currency code cannot contain a digit, so these are mistyped dates.
         # They used to reach validate_currency and exit 1 with "Invalid currency
@@ -1255,6 +1252,23 @@ class TestCLI:
         assert rc == 2
         assert "not a valid date" in err
         assert "Invalid currency code" not in err
+
+    @pytest.mark.parametrize("token", ["20250115", "2025-W03-1"])
+    def test_non_hyphenated_forms_rejected_on_every_python(self, token, capsys):
+        # date.fromisoformat widened in 3.11: these parse there but not on 3.9,
+        # and "2025-W03-1" would silently resolve to 2025-01-13 — a day the user
+        # never named. The shape gate makes every supported version agree.
+        rc = main(["USD", token])
+        assert rc == 2
+        assert "not a valid date" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("flag", ["--from", "--to"])
+    def test_lenient_forms_rejected_via_flags_too(self, flag, capsys):
+        argv = ["USD", flag, "20250115"]
+        if flag == "--to":
+            argv[1:1] = ["--from", "2025-01-01"]
+        assert main(argv) == 2
+        assert "not a valid date" in capsys.readouterr().err
 
     def test_date_before_currency_is_rejected_clearly(self, capsys):
         # Valid date, wrong position: _split_trailing_date only inspects the
@@ -1371,14 +1385,14 @@ class TestReadPairs:
     def test_raises_on_bad_date(self, tmp_path):
         from ecbfx.cli import _read_pairs
         f = self._make_file(tmp_path, "not-a-date,USD\n")
-        with pytest.raises(ValueError, match="not a valid YYYY-MM-DD"):
+        with pytest.raises(ValueError, match="not a valid date"):
             _read_pairs(f)
 
     def test_raises_on_invalid_calendar_date(self, tmp_path):
         from ecbfx.cli import _read_pairs
         # 2025-02-29 doesn't exist (2025 is not a leap year)
         f = self._make_file(tmp_path, "2025-02-29,USD\n")
-        with pytest.raises(ValueError, match="not a valid YYYY-MM-DD"):
+        with pytest.raises(ValueError, match="not a valid date"):
             _read_pairs(f)
 
     def test_accepts_leap_day_in_leap_year(self, tmp_path):
@@ -1461,3 +1475,31 @@ class TestCLIPairs:
     def test_pairs_missing_file_errors(self, capsys):
         rc = main(["--pairs", "/nonexistent/file.csv"])
         assert rc == 2
+
+
+# ── --pairs date filters (regression: used to escape main() uncaught) ──────────
+
+class TestPairsDateFilterParsing:
+
+    def test_malformed_from_is_a_usage_error_not_a_traceback(self, tmp_path, capsys):
+        # These two parses ran outside the try, so a bad --from propagated out of
+        # main() as an uncaught ValueError instead of printing an error.
+        f = tmp_path / "p.csv"
+        f.write_text("2025-01-15,USD\n")
+        rc = main(["--pairs", str(f), "--from", "not-a-date"])
+        assert rc == 2
+        assert "not a valid date" in capsys.readouterr().err
+
+    def test_lenient_date_form_rejected_in_pairs_filter(self, tmp_path, capsys):
+        f = tmp_path / "p.csv"
+        f.write_text("2025-01-15,USD\n")
+        rc = main(["--pairs", str(f), "--from", "20250115"])
+        assert rc == 2
+        assert "not a valid date" in capsys.readouterr().err
+
+    def test_lenient_date_form_rejected_inside_the_pairs_file(self, tmp_path, capsys):
+        f = tmp_path / "p.csv"
+        f.write_text("20250115,USD\n")
+        rc = main(["--pairs", str(f)])
+        assert rc == 2
+        assert "not a valid date" in capsys.readouterr().err

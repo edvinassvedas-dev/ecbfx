@@ -1,6 +1,12 @@
 # Changelog
 
 ## 0.2.1 — unreleased
+- Fixed: `--pairs` with a malformed `--from`/`--to` crashed with an uncaught
+  traceback instead of reporting a usage error
+- Changed: dates must be written `YYYY-MM-DD` everywhere. Python 3.11 widened
+  `date.fromisoformat`, so `20250115` and ISO week dates like `2025-W03-1` were
+  accepted on new interpreters and rejected on old ones — and a week date
+  resolved to a day the user never named. All supported versions now agree
 - Fixed: a mistyped date was reported as an invalid currency code and exited 1
   instead of 2 — `ecbfx USD 2025/01/15` now says the date is invalid. Also covers
   a valid date given before the currency codes, and names the offending flag when
