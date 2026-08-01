@@ -13,6 +13,7 @@ from datetime import date
 
 from ecbfx.api import (
     ECBError,
+    RETRIES,
     validate_currency,
     fetch_ecb_raw,
     fetch_latest,
@@ -39,6 +40,24 @@ EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-13,1.0250
 EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-14,1.0300
 EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-15,1.0350
 """
+
+
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    """
+    Neutralise the retry backoff in fetch_ecb_raw and record what it asked for.
+
+    Autouse on purpose: no test here has a legitimate reason to block on real
+    time, and test_raises_after_retries_on_500 once spent 7.06s of the suite's
+    7.38s total sleeping for real. Making this opt-in would let the next
+    retrying test silently reintroduce that.
+
+    Yields the list of requested wait durations, so a test can assert on the
+    retry cadence instead of experiencing it.
+    """
+    waits: list[float] = []
+    monkeypatch.setattr("ecbfx.api.time.sleep", waits.append)
+    return waits
 
 
 # ── parse_ecb_csv ──────────────────────────────────────────────────────────────
@@ -167,26 +186,41 @@ class TestFetchEcbRaw:
         assert "TIME_PERIOD" in text
 
     @resp_mock.activate
-    def test_raises_after_retries_on_500(self):
-        for _ in range(3):
+    def test_raises_after_retries_on_500(self, no_sleep):
+        for _ in range(RETRIES):
             resp_mock.add(resp_mock.GET, ECB_URL_USD, status=500)
         with pytest.raises(ECBError, match="ECB fetch failed"):
             fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+        assert len(resp_mock.calls) == RETRIES
 
     @resp_mock.activate
-    def test_no_retry_on_404(self):
+    def test_backoff_is_exponential_and_capped(self, no_sleep):
+        # RETRIES attempts means RETRIES-1 waits — the loop does not sleep
+        # after the final failure, it raises.
+        for _ in range(RETRIES):
+            resp_mock.add(resp_mock.GET, ECB_URL_USD, status=500)
+        with pytest.raises(ECBError):
+            fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+        assert len(no_sleep) == RETRIES - 1
+        assert no_sleep == sorted(no_sleep) and len(set(no_sleep)) == len(no_sleep)
+        assert all(0 < w <= 30 for w in no_sleep)
+
+    @resp_mock.activate
+    def test_no_retry_on_404(self, no_sleep):
         # 404 is a client error — must raise immediately without retrying.
-        # If retry occurred, responses would raise ConnectionError on the
-        # second call — passing here proves only one call was made.
         resp_mock.add(resp_mock.GET, ECB_URL_USD, status=404)
         with pytest.raises(ECBError, match="404"):
             fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+        assert len(resp_mock.calls) == 1
+        assert no_sleep == []
 
     @resp_mock.activate
-    def test_no_retry_on_400(self):
+    def test_no_retry_on_400(self, no_sleep):
         resp_mock.add(resp_mock.GET, ECB_URL_USD, status=400)
         with pytest.raises(ECBError, match="400"):
             fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+        assert len(resp_mock.calls) == 1
+        assert no_sleep == []
 
     @resp_mock.activate
     def test_raises_on_html_response(self):
