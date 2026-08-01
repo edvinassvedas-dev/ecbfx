@@ -1,6 +1,16 @@
 # Changelog
 
 ## 0.2.1 — unreleased
+- Changed: `fetch_rates()` now collapses duplicate currencies, so
+  `fetch_rates(["USD", "usd"])` makes one HTTP call and returns one row per
+  date instead of two. `fetch_rates_for_pairs()` already behaved this way
+- Fixed: the CLI closes its HTTP session on every exit path; it previously
+  leaked the connection pool and emitted `ResourceWarning` under `-W error`
+- Fixed: the gap-fill error now says "calendar days" — `MAX_GAP_DAYS` counts
+  calendar days, and "days" read as business days in a finance context
+- Fixed: `resolve_rate()`'s docstring described falling back to the *nearest*
+  available date with a tie-break rule. It has always used the most recent
+  *prior* date only, and no tie is possible
 - Added: `--timeout N` (default 30), and a `timeout` parameter on `fetch_rates()`,
   `fetch_rates_for_pairs()` and `fetch_latest()`. `fetch_ecb_raw()` documented one
   but no caller forwarded it, so a hung connection blocked the CLI for ~96s with

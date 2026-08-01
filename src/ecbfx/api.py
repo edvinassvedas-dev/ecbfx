@@ -2,7 +2,10 @@
 ecbfx.api
 ==========
 Low-level ECB SDMX data fetcher and parser.
-Public functions have no side effects beyond outbound HTTP requests.
+
+Public functions have no side effects beyond outbound HTTP requests and
+logging on the "ecbfx.api" logger. A NullHandler is installed, so nothing is
+written anywhere unless the embedding application configures logging.
 """
 
 from __future__ import annotations
@@ -37,12 +40,25 @@ __all__ = [
     "fetch_latest",
 ]
 
+# The widest gap between two consecutive ECB publication days. Derived from the
+# TARGET closing days (1 Jan, Good Friday, Easter Monday, 1 May, 25–26 Dec): the
+# worst case is Thursday publishes, Good Friday and Easter Monday close, Tuesday
+# publishes — 5 calendar days. Christmas with 25 Dec on a Thursday gives the same.
+#
+# This is exact, not padded: one additional closing day and resolve_rate would
+# start raising where it used to gap-fill. That is deliberate — an unexpected gap
+# should surface rather than silently resolve to a staler rate — but it means
+# widening the value is a behaviour change, not a tuning tweak.
 MAX_GAP_DAYS             = 5
 RETRIES                  = 3
 BASE_URL                 = "https://data-api.ecb.europa.eu/service/data"
-# Log a warning when fetch_rates_for_pairs spans more than this many days —
-# the full range is still fetched in one call, but users should be aware
-# of the payload size for very sparse historical data.
+# Log a warning when fetch_rates_for_pairs spans more than this many days — the
+# full range is still fetched in one call, so two transactions years apart pull
+# everything in between.
+#
+# 365 is simply "about a year": a human-meaningful threshold for "this span is
+# wider than you probably intended", not a measured limit. A year of daily rates
+# is only ~260 rows, so the trigger is about surprise, not payload size.
 SPARSE_WARNING_THRESHOLD = 365
 
 # Identify the client to the ECB — a courtesy that also reduces throttling risk.
@@ -236,12 +252,20 @@ def resolve_rate(daily: Dict[date, float], target: date,
     """
     Return the rate for target date.
 
-    gap_fill=True  (default): falls back to the nearest available date within
-                              MAX_GAP_DAYS — handles weekends and public holidays.
-                              When two dates are equidistant (e.g. a mid-week
-                              holiday), the earlier date is preferred for
-                              consistency with standard financial convention.
-    gap_fill=False (strict):  raises ECBError if target date has no exact match.
+    gap_fill=True  (default): Last Observation Carried Forward. Falls back to
+                              the most recent trading day *strictly before*
+                              target, provided it is within MAX_GAP_DAYS
+                              calendar days — this covers weekends and public
+                              holidays. A later date is never used, even when
+                              it is closer: doing so would leak information
+                              that did not exist on the target date
+                              (look-ahead bias). Because only prior dates are
+                              considered, no two candidates can be equidistant
+                              and there is no tie to break.
+    gap_fill=False (strict):  raises ECBError if target has no exact match.
+
+    Raises ECBError if `daily` is empty, if no trading day precedes target, or
+    if the closest preceding trading day is more than MAX_GAP_DAYS away.
     """
     if not daily:
         raise ECBError(
@@ -278,15 +302,18 @@ def resolve_rate(daily: Dict[date, float], target: date,
             "Consider widening the date range."
         )
 
-    gap = abs((closest - target).days)
+    # No abs() — `closest` is drawn from dates strictly before `target`, so the
+    # difference is always positive.
+    gap = (target - closest).days
 
     if gap > MAX_GAP_DAYS:
         raise ECBError(
-            f"No ECB rate within {MAX_GAP_DAYS} days of {target} for {currency}. "
-            f"Closest available: {closest} ({gap} days away)."
+            f"No ECB rate within {MAX_GAP_DAYS} calendar days of {target} for "
+            f"{currency}. Closest available: {closest} ({gap} calendar days earlier)."
         )
 
-    logger.debug("Gap-filled %s %s → %s (%d day(s))", currency, target, closest, gap)
+    logger.debug("Gap-filled %s %s → %s (%d calendar day(s))",
+                 currency, target, closest, gap)
     return daily[closest]
 
 
@@ -356,6 +383,10 @@ def fetch_rates(
     List of dicts: {date, currency, rate, convention}
     convention is "EUR/CCY" (direct) or "CCY/EUR" (indirect).
 
+    **Sorted by (date, currency)** — not by the order `currencies` was given in.
+    fetch_rates_for_pairs differs here: it preserves input order. Duplicate
+    currencies are collapsed, so ["USD", "usd"] yields one row per date.
+
     Raises ECBError if start is after end — checked before any HTTP request,
     because an inverted range otherwise burns a fetch and then returns an empty
     list, which reads as "no data for this range" rather than "bad arguments".
@@ -367,8 +398,15 @@ def fetch_rates(
 
     results = []
 
-    for currency in currencies:
-        currency = validate_currency(currency)
+    # Deduplicate after normalising, so ["usd", " USD "] is one currency and one
+    # HTTP call. dict preserves insertion order, so first-seen order is kept —
+    # it only affects fetch order, since the output is sorted before returning.
+    # fetch_rates_for_pairs has always deduplicated; the two now agree.
+    unique_currencies = list(dict.fromkeys(
+        validate_currency(c) for c in currencies
+    ))
+
+    for currency in unique_currencies:
 
         if currency == "EUR":
             d = start
@@ -427,9 +465,9 @@ def fetch_latest(
     Return the most recent available ECB rate for each currency.
 
     Fetches the past `lookback_days` calendar days and returns only the row
-    with the latest date. Default of 14 days safely covers extended holiday
-    periods (e.g. Christmas/New Year break) that can run up to 10 calendar
-    days with no trading days.
+    with the latest date. The widest gap between ECB publication days is 5
+    calendar days (see MAX_GAP_DAYS), so the 14-day default clears it with room
+    to spare even when a request lands mid-holiday.
 
     With direct=True, `decimals` is a floor on significant digits rather than a
     literal decimal count — see _apply_convention.
@@ -505,7 +543,10 @@ def fetch_rates_for_pairs(
     Returns
     -------
     List of dicts: {date, currency, rate, convention}
-    Ordered to match the input pairs list.
+
+    **Ordered to match the input pairs list**, including repeats — one output
+    row per input pair, even where two pairs are identical. fetch_rates differs
+    here: it sorts by (date, currency).
 
     There is no start > end guard here, unlike fetch_rates: the window is
     derived as min(dates) → max(dates), so it cannot be inverted.

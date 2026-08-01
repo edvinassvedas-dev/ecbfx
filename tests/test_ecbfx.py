@@ -13,13 +13,15 @@ import logging
 import re
 
 import pytest
+import requests
 import responses as resp_mock
-from datetime import date
+from datetime import date, timedelta
 
 from ecbfx import api
 from ecbfx.api import (
     _apply_convention,
     ECBError,
+    MAX_GAP_DAYS,
     RETRIES,
     validate_currency,
     fetch_ecb_raw,
@@ -260,6 +262,32 @@ class TestResolveRate:
         far_date = date(2025, 1, 25)
         with pytest.raises(ECBError, match="No ECB rate within"):
             resolve_rate(self.DAILY, far_date, "USD", gap_fill=True)
+
+    def test_gap_boundary_is_max_gap_days_inclusive(self):
+        # Pins the constant behaviourally rather than asserting its value.
+        # MAX_GAP_DAYS is derived exactly from the TARGET calendar (Good Friday
+        # to Easter Tuesday is 5 calendar days) with no padding, so the boundary
+        # is load-bearing: at the limit it must resolve, one past it must raise.
+        anchor = date(2025, 4, 17)                       # the Thursday before Easter
+        daily = {anchor: 1.0800}
+        at_limit = anchor + timedelta(days=MAX_GAP_DAYS)
+        assert resolve_rate(daily, at_limit, "USD") == 1.0800
+        with pytest.raises(ECBError, match="No ECB rate within"):
+            resolve_rate(daily, at_limit + timedelta(days=1), "USD")
+
+    def test_gap_error_says_calendar_days(self):
+        # MAX_GAP_DAYS counts calendar days, not business days; the message
+        # used to say only "days", which reads as business days in a finance
+        # context and overstates the window by ~40%.
+        with pytest.raises(ECBError, match="calendar days"):
+            resolve_rate(self.DAILY, date(2025, 1, 25), "USD", gap_fill=True)
+
+    def test_reported_gap_is_positive(self):
+        # `closest` is always strictly before `target`, so the reported distance
+        # must be a positive count — the old abs() was dead code hiding that.
+        with pytest.raises(ECBError) as excinfo:
+            resolve_rate(self.DAILY, date(2025, 1, 25), "USD", gap_fill=True)
+        assert "10 calendar days earlier" in str(excinfo.value)
 
     def test_no_gap_fill_raises_on_missing_date(self):
         # Sunday — ECB has no rate, strict mode should raise
@@ -628,6 +656,39 @@ class TestFetchRates:
         with pytest.raises(ECBError, match="start .* is after end"):
             fetch_rates(["USD"], date(2025, 1, 15), date(2025, 1, 10))
         assert len(resp_mock.calls) == 0
+
+    @resp_mock.activate
+    def test_duplicate_currencies_collapse_to_one_fetch(self):
+        # fetch_rates_for_pairs has always deduplicated; these now agree.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD", "USD"], date(2025, 1, 15), date(2025, 1, 15))
+        assert len(resp_mock.calls) == 1
+        assert len(rows) == 1
+
+    @resp_mock.activate
+    def test_dedupe_happens_after_normalisation(self):
+        # " usd " and "USD" are the same currency; dedupe must run on the
+        # normalised form or the collapse silently fails to trigger.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates([" usd ", "USD"], date(2025, 1, 15), date(2025, 1, 15))
+        assert len(resp_mock.calls) == 1
+        assert len(rows) == 1
+        assert rows[0]["currency"] == "USD"
+
+    @resp_mock.activate
+    def test_output_is_sorted_by_date_then_currency(self):
+        # The documented contract, and the point of difference from
+        # fetch_rates_for_pairs, which preserves input order instead.
+        for url in (ECB_URL_KRW, ECB_URL_USD):
+            resp_mock.add(resp_mock.GET, url,
+                          body=KRW_CSV if url is ECB_URL_KRW else SAMPLE_CSV,
+                          status=200, content_type="text/csv")
+        rows = fetch_rates(["USD", "KRW"], date(2025, 1, 14), date(2025, 1, 15))
+        got = [(r["date"], r["currency"]) for r in rows]
+        assert got == sorted(got)
+        assert got[0] == ("2025-01-14", "KRW")
 
     @resp_mock.activate
     def test_equal_start_and_end_is_allowed(self):
@@ -1080,6 +1141,34 @@ class TestCLI:
         rc = main(["2025-01-15", "--latest"])
         assert rc == 2
         assert "cannot be combined with date arguments" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("argv,expected_rc", [
+        (["USD", "2025-01-15", "--quiet"], 0),   # success path
+        (["XXX", "2025-01-15", "--quiet"], 1),   # ECBError path
+    ])
+    def test_session_is_closed_on_every_exit_path(self, argv, expected_rc,
+                                                  monkeypatch, capsys):
+        # A bare Session() leaks the connection pool and trips ResourceWarning
+        # under `python -W error`. main() has many returns, so the guarantee has
+        # to come from a `with`, not a close() before each one.
+        closed = []
+        real_close = requests.Session.close
+
+        def spy(self):
+            closed.append(self)
+            return real_close(self)
+
+        monkeypatch.setattr("requests.Session.close", spy)
+        with resp_mock.RequestsMock(assert_all_requests_are_fired=False) as rm:
+            rm.add(resp_mock.GET, ECB_URL_USD,
+                   body=SAMPLE_CSV, status=200, content_type="text/csv")
+            rm.add(resp_mock.GET,
+                   "https://data-api.ecb.europa.eu/service/data/EXR/D.XXX.EUR.SP00.A",
+                   status=404)
+            rc = main(argv)
+        capsys.readouterr()
+        assert rc == expected_rc
+        assert closed, "requests.Session was never closed"
 
     def test_help_still_documents_the_trailing_date(self, capsys):
         # The DATE positional is gone from the parser, so usage= carries it.

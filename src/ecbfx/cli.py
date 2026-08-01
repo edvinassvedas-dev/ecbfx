@@ -442,32 +442,91 @@ def main(argv: List[str] | None = None) -> int:
               file=sys.stderr)
         return 2
 
-    # Shared session reuses TCP connections across all fetch calls
-    session = requests.Session()
+    # Shared session reuses TCP connections across all fetch calls, and the
+    # `with` closes it on every exit path — a bare Session() leaks the
+    # connection pool and emits ResourceWarning under `python -W error`.
+    with requests.Session() as session:
 
-    # ── --pairs mode ───────────────────────────────────────────────────────────
-    if args.pairs_source is not None:
+        # ── --pairs mode ───────────────────────────────────────────────────────────
+        if args.pairs_source is not None:
+            if args.latest:
+                print(RED("Error: --pairs cannot be combined with --latest."),
+                      file=sys.stderr)
+                return 2
+            date_from = date.fromisoformat(args.date_from) if args.date_from else None
+            date_to   = date.fromisoformat(args.date_to)   if args.date_to   else None
+
+            try:
+                pairs = _read_pairs(args.pairs_source, date_from, date_to)
+            except (ValueError, OSError) as exc:
+                print(RED(f"Error reading pairs: {exc}"), file=sys.stderr)
+                return 2
+
+            if not args.quiet and not args.csv and sys.stdout.isatty():
+                conv   = "direct (EUR/CCY)" if args.direct else "indirect (CCY/EUR)"
+                strict = "  ·  strict (no gap fill)" if args.no_gap_fill else ""
+                print(DIM(f"\n  ECB rates  {len(pairs)} pairs  ·  {conv}{strict}\n"))
+
+            try:
+                rows = fetch_rates_for_pairs(
+                    pairs,
+                    direct=args.direct,
+                    decimals=args.decimals,
+                    gap_fill=not args.no_gap_fill,
+                    session=session,
+                    timeout=args.timeout,
+                )
+            except ECBError as exc:
+                print(RED(f"Error: {exc}"), file=sys.stderr)
+                return 1
+
+            _output(rows, args)
+            return 0
+
+        # ── --latest mode ──────────────────────────────────────────────────────────
         if args.latest:
-            print(RED("Error: --pairs cannot be combined with --latest."),
-                  file=sys.stderr)
-            return 2
-        date_from = date.fromisoformat(args.date_from) if args.date_from else None
-        date_to   = date.fromisoformat(args.date_to)   if args.date_to   else None
+            # A trailing date is a positional, so it lands in args.currencies —
+            # `ecbfx USD 2025-01-15 --latest` must be rejected as a usage error, not
+            # fail later with "Invalid currency code '2025-01-15'".
+            currencies, trailing_date = _split_trailing_date(list(args.currencies))
+            if args.date_from or args.date_to or trailing_date:
+                print(RED("Error: --latest cannot be combined with date arguments."),
+                      file=sys.stderr)
+                return 2
+            if not currencies:
+                print(RED("Error: at least one currency code is required with --latest."),
+                      file=sys.stderr)
+                return 2
+            if args.no_gap_fill:
+                print(RED("Error: --latest and --no-gap-fill cannot be combined."),
+                      file=sys.stderr)
+                return 2
+            try:
+                rows = fetch_latest(currencies, direct=args.direct,
+                                    decimals=args.decimals, session=session,
+                                    timeout=args.timeout)
+            except ECBError as exc:
+                print(RED(f"Error: {exc}"), file=sys.stderr)
+                return 1
+            _output(rows, args)
+            return 0
 
+        # ── Normal date-range mode ─────────────────────────────────────────────────
         try:
-            pairs = _read_pairs(args.pairs_source, date_from, date_to)
-        except (ValueError, OSError) as exc:
-            print(RED(f"Error reading pairs: {exc}"), file=sys.stderr)
+            currencies, start, end = _resolve_dates(args)
+        except ValueError as exc:
+            print(RED(f"Error: {exc}"), file=sys.stderr)
             return 2
 
         if not args.quiet and not args.csv and sys.stdout.isatty():
+            label  = str(start) if start == end else f"{start} → {end}"
             conv   = "direct (EUR/CCY)" if args.direct else "indirect (CCY/EUR)"
             strict = "  ·  strict (no gap fill)" if args.no_gap_fill else ""
-            print(DIM(f"\n  ECB rates  {len(pairs)} pairs  ·  {conv}{strict}\n"))
+            print(DIM(f"\n  ECB rates  {label}  ·  {conv}{strict}\n"))
 
         try:
-            rows = fetch_rates_for_pairs(
-                pairs,
+            rows = fetch_rates(
+                currencies, start, end,
                 direct=args.direct,
                 decimals=args.decimals,
                 gap_fill=not args.no_gap_fill,
@@ -480,63 +539,6 @@ def main(argv: List[str] | None = None) -> int:
 
         _output(rows, args)
         return 0
-
-    # ── --latest mode ──────────────────────────────────────────────────────────
-    if args.latest:
-        # A trailing date is a positional, so it lands in args.currencies —
-        # `ecbfx USD 2025-01-15 --latest` must be rejected as a usage error, not
-        # fail later with "Invalid currency code '2025-01-15'".
-        currencies, trailing_date = _split_trailing_date(list(args.currencies))
-        if args.date_from or args.date_to or trailing_date:
-            print(RED("Error: --latest cannot be combined with date arguments."),
-                  file=sys.stderr)
-            return 2
-        if not currencies:
-            print(RED("Error: at least one currency code is required with --latest."),
-                  file=sys.stderr)
-            return 2
-        if args.no_gap_fill:
-            print(RED("Error: --latest and --no-gap-fill cannot be combined."),
-                  file=sys.stderr)
-            return 2
-        try:
-            rows = fetch_latest(currencies, direct=args.direct,
-                                decimals=args.decimals, session=session,
-                                timeout=args.timeout)
-        except ECBError as exc:
-            print(RED(f"Error: {exc}"), file=sys.stderr)
-            return 1
-        _output(rows, args)
-        return 0
-
-    # ── Normal date-range mode ─────────────────────────────────────────────────
-    try:
-        currencies, start, end = _resolve_dates(args)
-    except ValueError as exc:
-        print(RED(f"Error: {exc}"), file=sys.stderr)
-        return 2
-
-    if not args.quiet and not args.csv and sys.stdout.isatty():
-        label  = str(start) if start == end else f"{start} → {end}"
-        conv   = "direct (EUR/CCY)" if args.direct else "indirect (CCY/EUR)"
-        strict = "  ·  strict (no gap fill)" if args.no_gap_fill else ""
-        print(DIM(f"\n  ECB rates  {label}  ·  {conv}{strict}\n"))
-
-    try:
-        rows = fetch_rates(
-            currencies, start, end,
-            direct=args.direct,
-            decimals=args.decimals,
-            gap_fill=not args.no_gap_fill,
-            session=session,
-            timeout=args.timeout,
-        )
-    except ECBError as exc:
-        print(RED(f"Error: {exc}"), file=sys.stderr)
-        return 1
-
-    _output(rows, args)
-    return 0
 
 
 if __name__ == "__main__":
