@@ -1,6 +1,10 @@
 # Changelog
 
 ## 0.2.1 — unreleased
+- Fixed: a mistyped date was reported as an invalid currency code and exited 1
+  instead of 2 — `ecbfx USD 2025/01/15` now says the date is invalid. Also covers
+  a valid date given before the currency codes, and names the offending flag when
+  `--from`/`--to` is malformed
 - Changed: `fetch_rates()` now collapses duplicate currencies, so
   `fetch_rates(["USD", "usd"])` makes one HTTP call and returns one row per
   date instead of two. `fetch_rates_for_pairs()` already behaved this way

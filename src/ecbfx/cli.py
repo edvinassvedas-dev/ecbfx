@@ -329,6 +329,36 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_iso_date(token: str) -> bool:
+    try:
+        date.fromisoformat(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_date_attempt(token: str) -> bool:
+    """
+    Whether a positional was meant as a date rather than a currency code.
+
+    `_CCY_RE` is `[A-Z]{3}`, so a currency can never contain a digit. Anything
+    digit-bearing in the positional list is a date the user typed, valid or not.
+    """
+    return any(ch.isdigit() for ch in token)
+
+
+def _parse_date(token: str, flag: Optional[str] = None) -> date:
+    """Parse YYYY-MM-DD, raising a ValueError that main() routes to exit 2."""
+    try:
+        return date.fromisoformat(token)
+    except ValueError:
+        where = f" for {flag}" if flag else ""
+        raise ValueError(
+            f"{token!r} is not a valid date{where}. "
+            "Expected YYYY-MM-DD, e.g. 2025-01-15."
+        ) from None
+
+
 def _split_trailing_date(currencies: List[str]) -> Tuple[List[str], Optional[str]]:
     """
     Split a trailing ISO-date token off the positional arguments.
@@ -340,13 +370,8 @@ def _split_trailing_date(currencies: List[str]) -> Tuple[List[str], Optional[str
 
     Returns (currencies_without_date, date_token_or_None).
     """
-    if currencies:
-        try:
-            date.fromisoformat(currencies[-1])
-        except ValueError:
-            pass
-        else:
-            return list(currencies[:-1]), currencies[-1]
+    if currencies and _is_iso_date(currencies[-1]):
+        return list(currencies[:-1]), currencies[-1]
     return list(currencies), None
 
 
@@ -365,6 +390,21 @@ def _resolve_dates(args: argparse.Namespace):
 
     currencies, positional_date = _split_trailing_date(list(args.currencies))
 
+    # Whatever is left must be currency codes. A digit-bearing leftover is a
+    # date the user typed — either malformed, or correct but not in the trailing
+    # position where it can be recognised. Reporting it here keeps it a usage
+    # error; falling through would surface it as "Invalid currency code
+    # '2025/01/15'" at exit 1, which is neither accurate nor the documented code.
+    for token in currencies:
+        if not _is_date_attempt(token):
+            continue
+        if _is_iso_date(token):
+            raise ValueError(
+                f"Date {token!r} must come last, after the currency codes — "
+                "e.g. 'ecbfx USD GBP 2025-01-15'."
+            )
+        _parse_date(token)      # malformed: raises with the date message
+
     if not currencies:
         raise ValueError("At least one currency code is required.")
 
@@ -373,11 +413,11 @@ def _resolve_dates(args: argparse.Namespace):
             raise ValueError(
                 "Positional DATE and --from/--to cannot be used together."
             )
-        d = date.fromisoformat(positional_date)
+        d = _parse_date(positional_date)
         return currencies, d, d
 
-    start = date.fromisoformat(args.date_from) if args.date_from else today
-    end   = date.fromisoformat(args.date_to)   if args.date_to   else (
+    start = _parse_date(args.date_from, "--from") if args.date_from else today
+    end   = _parse_date(args.date_to, "--to")     if args.date_to   else (
         start if args.date_from else today
     )
 
@@ -461,7 +501,13 @@ def main(argv: List[str] | None = None) -> int:
             # `ecbfx USD 2025-01-15 --latest` must be rejected as a usage error, not
             # fail later with "Invalid currency code '2025-01-15'".
             currencies, trailing_date = _split_trailing_date(list(args.currencies))
-            if args.date_from or args.date_to or trailing_date:
+            # A malformed date is still a date argument for this guard's
+            # purposes — reporting the conflict is more useful than a format
+            # complaint about a value that would be rejected regardless.
+            supplied_a_date = bool(trailing_date) or any(
+                _is_date_attempt(t) for t in currencies
+            )
+            if args.date_from or args.date_to or supplied_a_date:
                 print(RED("Error: --latest cannot be combined with date arguments."),
                       file=sys.stderr)
                 return 2

@@ -1241,6 +1241,47 @@ class TestCLI:
         assert rc == expected_rc
         assert closed, "requests.Session was never closed"
 
+    # "20250115" is deliberately absent: fromisoformat accepts it on 3.11+, so
+    # it is a *valid* date here, not a malformed one. Rejecting it belongs to
+    # the cross-version shape check (TODO item 25), not to this fix.
+    @pytest.mark.parametrize("bad", ["2025/01/15", "15-01-2025",
+                                     "2025-02-30", "2025-13-45"])
+    def test_malformed_date_is_a_usage_error(self, bad, capsys):
+        # A currency code cannot contain a digit, so these are mistyped dates.
+        # They used to reach validate_currency and exit 1 with "Invalid currency
+        # code", contradicting the exit-2 contract documented in README.
+        rc = main(["USD", bad])
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "not a valid date" in err
+        assert "Invalid currency code" not in err
+
+    def test_date_before_currency_is_rejected_clearly(self, capsys):
+        # Valid date, wrong position: _split_trailing_date only inspects the
+        # last token, so this reached validate_currency too.
+        rc = main(["2025-01-15", "USD"])
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "must come last" in err
+
+    @pytest.mark.parametrize("flag", ["--from", "--to"])
+    def test_malformed_flag_date_names_the_flag(self, flag, capsys):
+        argv = ["USD", flag, "2025-13-45"]
+        if flag == "--to":
+            argv[1:1] = ["--from", "2025-01-01"]
+        rc = main(argv)
+        err = capsys.readouterr().err
+        assert rc == 2
+        assert "not a valid date" in err and flag in err
+
+    def test_malformed_date_with_latest_reports_the_conflict(self, capsys):
+        # Even a malformed date is a date argument here: reporting the --latest
+        # conflict is more useful than a format complaint about a value that
+        # would be rejected either way.
+        rc = main(["USD", "2025/01/15", "--latest"])
+        assert rc == 2
+        assert "cannot be combined with date arguments" in capsys.readouterr().err
+
     def test_help_still_documents_the_trailing_date(self, capsys):
         # The DATE positional is gone from the parser, so usage= carries it.
         rc = main(["--help"])
