@@ -54,34 +54,55 @@ GREEN  = lambda t: _ansi("32", t)
 RED    = lambda t: _ansi("31", t)
 
 
+PLAIN   = lambda t: t
+INDENT  = "  "
+GUTTER  = 2
+
+_HEADERS = ("Date", "CCY", "Convention", "Rate")
+# One colour per column, header row excepted (it is uniformly BOLD).
+_COLOURS = (CYAN, PLAIN, DIM, GREEN)
+
+
 def _print_table(rows: List[dict]) -> None:
     """Pretty-print rows as an aligned table to stdout."""
     if not rows:
         print(DIM("  (no data)"))
         return
 
-    w_date = max(len(r["date"])       for r in rows)
-    w_ccy  = max(len(r["currency"])   for r in rows)
-    w_conv = max(len(r["convention"]) for r in rows)
-    w_rate = max(len(str(r["rate"]))  for r in rows)
+    cells = [
+        (r["date"], r["currency"], r["convention"], str(r["rate"]))
+        for r in rows
+    ]
 
-    header = (
-        f"  {BOLD('Date'): <{w_date + 10}}"
-        f"{BOLD('CCY'): <{w_ccy + 10}}"
-        f"{BOLD('Convention'): <{w_conv + 10}}"
-        f"{BOLD('Rate'):>{w_rate}}"
-    )
-    sep = "  " + DIM("─" * (w_date + w_ccy + w_conv + w_rate + 6))
-    print(header)
-    print(sep)
+    # Size each column against its header label as well as its data: the label
+    # "Convention" is wider than a value like "USD/EUR", and sizing on the data
+    # alone is what made the header labels run together in tty mode.
+    widths = [
+        max(len(head), *(len(row[i]) for row in cells))
+        for i, head in enumerate(_HEADERS)
+    ]
 
-    for r in rows:
-        print(
-            f"  {CYAN(r['date']): <{w_date + 10}}"
-            f"{r['currency']: <{w_ccy + 10}}"
-            f"{DIM(r['convention']): <{w_conv + 10}}"
-            f"{GREEN(str(r['rate'])):>{w_rate + 9}}"
-        )
+    def _row(values, colours) -> str:
+        # Pad first, colour second. ANSI escapes occupy no width on screen but
+        # do count against an f-string field width, so padding an already
+        # coloured string aligns nothing — and the overhead is not even
+        # constant (BOLD/DIM 8 chars, CYAN/GREEN 9, non-tty 0), which is why
+        # the old +10/+9/+6 constants could never all be right at once.
+        painted = []
+        for i, (text, width) in enumerate(zip(values, widths)):
+            last = i == len(widths) - 1
+            painted.append(colours[i](text.rjust(width) if last
+                                      else text.ljust(width)))
+        return INDENT + (" " * GUTTER).join(painted)
+
+    # The separator spans exactly the columns plus the gutters between them,
+    # derived from the same widths rather than a fourth ad-hoc formula.
+    rule_width = sum(widths) + GUTTER * (len(widths) - 1)
+
+    print(_row(_HEADERS, (BOLD,) * len(_HEADERS)))
+    print(INDENT + DIM("─" * rule_width))
+    for row in cells:
+        print(_row(row, _COLOURS))
     print()
 
 

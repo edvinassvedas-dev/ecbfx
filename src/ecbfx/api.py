@@ -15,6 +15,7 @@ import time
 from collections import defaultdict
 from datetime import date, timedelta
 from io import StringIO
+from math import floor, log10
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -282,6 +283,34 @@ def resolve_rate(daily: Dict[date, float], target: date,
     return daily[closest]
 
 
+# ── Output conversion ──────────────────────────────────────────────────────────
+
+def _apply_convention(indirect: float, direct: bool, decimals: int) -> float:
+    """
+    Round a stored rate for output, inverting it first when `direct` is set.
+
+    This is the only place rounding and inversion happen — rates are held at
+    full float precision everywhere else (see parse_ecb_csv and resolve_rate).
+    Both fetch_rates and fetch_rates_for_pairs route through here so the two
+    cannot drift apart.
+
+    When inverting, `decimals` is a floor on *significant digits* rather than a
+    literal count of decimal places. A plain round(1 / 1502.5, 4) yields 0.0007,
+    a 5.2% error, because a direct KRW rate has no significant digits above the
+    fourth decimal place at all. Extending the precision by the magnitude of the
+    indirect rate keeps exactly `decimals` significant digits.
+
+    Rates below 10 are unaffected: floor(log10(indirect)) is 0 there, so the
+    output is identical to the unextended form.
+    """
+    if not direct:
+        return round(indirect, decimals)
+    # decimals=0 is an explicit request for an integer, which outranks
+    # preserving precision — leave that case unextended.
+    extra = 0 if decimals == 0 else max(0, floor(log10(indirect)))
+    return round(1 / indirect, decimals + extra)
+
+
 # ── High-level ─────────────────────────────────────────────────────────────────
 
 def fetch_rates(
@@ -302,7 +331,13 @@ def fetch_rates(
     start, end : inclusive date range
     direct     : if True, return EUR per 1 foreign unit (inverted);
                  if False (default), return foreign units per 1 EUR (ECB native)
-    decimals   : decimal places to round the output rate to (default 4)
+    decimals   : decimal places to round the output rate to (default 4).
+                 With direct=True this is a floor on *significant* digits, not
+                 a literal decimal count: precision is extended by the magnitude
+                 of the ECB rate, so an inverted high-ratio rate (JPY, HUF, KRW)
+                 keeps `decimals` significant digits instead of collapsing.
+                 decimals=0 disables the extension. Rates below 10 are
+                 unaffected either way.
     gap_fill   : if False, raise ECBError on weekends/holidays instead of
                  substituting the nearest available rate
 
@@ -346,8 +381,7 @@ def fetch_rates(
         d = start
         while d <= end:
             indirect_rate = resolve_rate(daily, d, currency, gap_fill=gap_fill)
-            rate = round(1 / indirect_rate, decimals) if direct \
-                   else round(indirect_rate, decimals)
+            rate = _apply_convention(indirect_rate, direct, decimals)
             results.append({
                 "date":       str(d),
                 "currency":   currency,
@@ -375,6 +409,9 @@ def fetch_latest(
     with the latest date. Default of 14 days safely covers extended holiday
     periods (e.g. Christmas/New Year break) that can run up to 10 calendar
     days with no trading days.
+
+    With direct=True, `decimals` is a floor on significant digits rather than a
+    literal decimal count — see _apply_convention.
 
     _today is an optional override for the current date, used in tests to
     avoid depending on the real system clock.
@@ -435,7 +472,9 @@ def fetch_rates_for_pairs(
                e.g. [(date(2025,1,15), "USD"), (date(2025,1,20), "GBP")]
     direct   : if True, return EUR per 1 foreign unit (inverted);
                if False (default), return foreign units per 1 EUR (ECB native)
-    decimals : decimal places to round the output rate to (default 4)
+    decimals : decimal places to round the output rate to (default 4). With
+               direct=True this is a floor on *significant* digits — see
+               _apply_convention. decimals=0 disables the extension.
     gap_fill : if False, raise ECBError on weekends/holidays instead of
                substituting the nearest available rate
 
@@ -486,7 +525,7 @@ def fetch_rates_for_pairs(
 
         for d in dates:
             indirect      = resolve_rate(daily, d, currency, gap_fill=gap_fill)
-            rate          = round(1 / indirect if direct else indirect, decimals)
+            rate          = _apply_convention(indirect, direct, decimals)
             rate_cache[(currency, str(d))] = rate
 
     # ── Reconstruct output in input order ─────────────────────────────────────

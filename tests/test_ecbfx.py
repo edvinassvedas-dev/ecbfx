@@ -7,7 +7,10 @@ HTTP calls are mocked with the `responses` library — no real network needed.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import logging
+import re
 
 import pytest
 import responses as resp_mock
@@ -15,6 +18,7 @@ from datetime import date
 
 from ecbfx import api
 from ecbfx.api import (
+    _apply_convention,
     ECBError,
     RETRIES,
     validate_currency,
@@ -25,7 +29,7 @@ from ecbfx.api import (
     resolve_rate,
     fetch_rates,
 )
-from ecbfx.cli import main
+from ecbfx.cli import _print_table, main
 
 
 # ── Fixtures ───────────────────────────────────────────────────────────────────
@@ -33,6 +37,10 @@ from ecbfx.cli import main
 ECB_URL_USD = (
     "https://data-api.ecb.europa.eu/service/data"
     "/EXR/D.USD.EUR.SP00.A"
+)
+ECB_URL_KRW = (
+    "https://data-api.ecb.europa.eu/service/data"
+    "/EXR/D.KRW.EUR.SP00.A"
 )
 
 # Minimal valid ECB CSV response (indirect: USD per 1 EUR)
@@ -42,6 +50,17 @@ EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-10,1.0200
 EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-13,1.0250
 EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-14,1.0300
 EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-15,1.0350
+"""
+
+# High-ratio fixture. SAMPLE_CSV rates are all 1.02–1.035, where decimal places
+# and significant digits coincide — it structurally cannot detect an inversion
+# or rounding fault, which is how a 5.2% error in `ecbfx KRW --direct` shipped.
+KRW_CSV = """\
+KEY,FREQ,CURRENCY,CURRENCY_DENOM,EXR_TYPE,EXR_SUFFIX,TIME_PERIOD,OBS_VALUE
+EXR.D.KRW.EUR.SP00.A,D,KRW,EUR,SP00,A,2025-01-10,1498.20
+EXR.D.KRW.EUR.SP00.A,D,KRW,EUR,SP00,A,2025-01-13,1500.75
+EXR.D.KRW.EUR.SP00.A,D,KRW,EUR,SP00,A,2025-01-14,1501.90
+EXR.D.KRW.EUR.SP00.A,D,KRW,EUR,SP00,A,2025-01-15,1502.50
 """
 
 
@@ -136,6 +155,44 @@ class TestParseEcbCsv:
         csv_with_none = "TIME_PERIOD,OBS_VALUE,EXTRA\n2025-01-15,1.035,\n"
         result = parse_ecb_csv(csv_with_none, "USD")
         assert date(2025, 1, 15) in result
+
+
+# ── _apply_convention ──────────────────────────────────────────────────────────
+
+class TestApplyConvention:
+
+    def test_indirect_is_plain_rounding(self):
+        assert _apply_convention(1502.5, False, 4) == 1502.5
+        assert _apply_convention(1.03456789, False, 4) == 1.0346
+
+    @pytest.mark.parametrize(
+        "indirect", [1.083, 9.9, 10.0, 163.2, 395.4, 1502.5, 9500.0, 9999.0]
+    )
+    @pytest.mark.parametrize("decimals", [2, 4, 6])
+    def test_direct_keeps_decimals_significant_digits(self, indirect, decimals):
+        # Rounding to n significant digits has relative error at most
+        # 0.5 * 10**(1-n) / mantissa, and the mantissa is at least 1, so 5e-n is
+        # the true bound. Note this is *not* the 1e-4 the audit proposed: at
+        # indirect=9500 the real error is 3.5e-4 and that assertion would fail.
+        direct = _apply_convention(indirect, True, decimals)
+        assert abs(indirect * direct - 1.0) <= 5 * 10 ** -decimals
+
+    @pytest.mark.parametrize("indirect", [1.0200, 1.0350, 1.0830, 9.9999])
+    def test_direct_below_10_is_unchanged(self, indirect):
+        # floor(log10(x)) == 0 for 1 <= x < 10, so the extension is a no-op
+        # there and previously-correct output must not move at all.
+        assert _apply_convention(indirect, True, 4) == round(1 / indirect, 4)
+
+    def test_direct_decimals_zero_skips_extension(self):
+        # An explicit request for an integer outranks preserving precision.
+        assert _apply_convention(1502.5, True, 0) == round(1 / 1502.5, 0)
+
+    def test_high_ratio_regression(self):
+        # The shipped behaviour was round(1 / 1502.5, 4) == 0.0007 — a 5.2%
+        # error, because a direct KRW rate has no significant digits above the
+        # fourth decimal place at all.
+        assert _apply_convention(1502.5, True, 4) == 0.0006656
+        assert _apply_convention(1502.5, True, 4) != 0.0007
 
 
 # ── resolve_rate ───────────────────────────────────────────────────────────────
@@ -461,6 +518,36 @@ class TestFetchRates:
         assert isinstance(rows[0]["rate"], float)
         assert rows[0]["rate"] == round(rows[0]["rate"], 0)
 
+    @resp_mock.activate
+    def test_direct_high_ratio_keeps_significant_digits(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_KRW,
+                      body=KRW_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["KRW"], date(2025, 1, 15), date(2025, 1, 15),
+                           direct=True)
+        assert rows[0]["convention"] == "EUR/KRW"
+        assert rows[0]["rate"] == 0.0006656   # 4 significant digits
+        assert rows[0]["rate"] != 0.0007      # what `ecbfx KRW --direct` shipped
+
+    @resp_mock.activate
+    def test_direct_high_ratio_round_trips(self):
+        for _ in range(2):
+            resp_mock.add(resp_mock.GET, ECB_URL_KRW,
+                          body=KRW_CSV, status=200, content_type="text/csv")
+        day = date(2025, 1, 15)
+        indirect = fetch_rates(["KRW"], day, day, direct=False)[0]["rate"]
+        direct   = fetch_rates(["KRW"], day, day, direct=True)[0]["rate"]
+        assert abs(indirect * direct - 1.0) <= 5e-4
+        # The old behaviour missed by 5.2%, far outside that bound.
+        assert abs(indirect * 0.0007 - 1.0) > 5e-2
+
+    @resp_mock.activate
+    def test_direct_high_ratio_honours_decimals_zero(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_KRW,
+                      body=KRW_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["KRW"], date(2025, 1, 15), date(2025, 1, 15),
+                           direct=True, decimals=0)
+        assert rows[0]["rate"] == 0.0
+
     def test_raises_on_invalid_currency(self):
         with pytest.raises(ECBError, match="Invalid currency code"):
             fetch_rates(["US$"], date(2025, 1, 13), date(2025, 1, 15))
@@ -697,6 +784,89 @@ EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-15,1.0350
         assert rows[1]["date"] == "2025-01-15"
         assert rows[0]["rate"] == pytest.approx(1.075, rel=1e-3)
         assert rows[1]["rate"] == pytest.approx(1.035, rel=1e-3)
+
+
+# ── _print_table ───────────────────────────────────────────────────────────────
+
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+TABLE_ROWS = [
+    {"date": "2025-01-15", "currency": "USD", "convention": "USD/EUR", "rate": 1.035},
+    {"date": "2025-01-16", "currency": "KRW", "convention": "EUR/KRW", "rate": 0.0006656},
+    {"date": "2025-01-17", "currency": "HUF", "convention": "HUF/EUR", "rate": 395.4},
+]
+
+
+class _FakeStdout(io.StringIO):
+    """StringIO with a controllable isatty() — what _ansi() branches on."""
+
+    def __init__(self, tty: bool):
+        super().__init__()
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+def _render_table(rows, tty: bool) -> str:
+    buf = _FakeStdout(tty)
+    with contextlib.redirect_stdout(buf):
+        _print_table(rows)
+    return buf.getvalue()
+
+
+def _visible_lines(rows, tty: bool):
+    return [
+        _ANSI_RE.sub("", line)
+        for line in _render_table(rows, tty).splitlines()
+        if line.strip()
+    ]
+
+
+@pytest.mark.parametrize("tty", [False, True], ids=["non-tty", "tty"])
+class TestPrintTable:
+    """
+    _print_table had zero coverage, which is how it shipped misaligned in both
+    tty and non-tty modes. Assertions here are on *visible* width — ANSI escapes
+    occupy no columns on screen, so the escapes must be stripped before
+    measuring anything.
+    """
+
+    def test_all_lines_have_equal_visible_width(self, tty):
+        widths = {len(line) for line in _visible_lines(TABLE_ROWS, tty)}
+        assert len(widths) == 1, f"ragged table, widths seen: {widths}"
+
+    def test_header_labels_do_not_collide(self, tty):
+        header = _visible_lines(TABLE_ROWS, tty)[0]
+        # In tty mode this used to render as "...ConventionRate".
+        assert header.split() == ["Date", "CCY", "Convention", "Rate"]
+
+    def test_rate_column_is_right_aligned(self, tty):
+        header, _rule, *data = _visible_lines(TABLE_ROWS, tty)
+        assert header.rstrip().endswith("Rate")
+        for line, row in zip(data, TABLE_ROWS):
+            assert line.rstrip().endswith(str(row["rate"]))
+        # Right alignment means every cell in the column ends at one offset.
+        assert len({len(l.rstrip()) for l in [header, *data]}) == 1
+
+    def test_rule_spans_exactly_the_columns(self, tty):
+        header, rule, *_ = _visible_lines(TABLE_ROWS, tty)
+        assert set(rule.strip()) == {"─"}
+        assert len(rule) == len(header)
+
+    def test_colour_applied_only_when_tty(self, tty):
+        assert ("\033[" in _render_table(TABLE_ROWS, tty)) is tty
+
+    def test_empty_rows_render_placeholder(self, tty):
+        assert "(no data)" in _render_table([], tty)
+
+    def test_widths_track_the_widest_value(self, tty):
+        # A rate far wider than its header must widen the column, not overflow.
+        wide = [{"date": "2025-01-15", "currency": "KRW",
+                 "convention": "EUR/KRW", "rate": 0.00066555740432612}]
+        lines = _visible_lines(wide, tty)
+        assert len({len(l) for l in lines}) == 1
+        assert lines[-1].rstrip().endswith("0.00066555740432612")
 
 
 # ── CLI (via main()) ───────────────────────────────────────────────────────────
