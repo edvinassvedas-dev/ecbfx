@@ -108,9 +108,6 @@ def validate_currency(currency: str) -> str:
         )
     return ccy
 
-# Keep the private alias so any external code that used _validate_currency
-# still works — will be removed in 0.3.0.
-_validate_currency = validate_currency
 
 
 # ── HTTP ───────────────────────────────────────────────────────────────────────

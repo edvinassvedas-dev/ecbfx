@@ -1,6 +1,7 @@
 # Changelog
 
-## 0.2.1 — 2026-08-01
+## 0.3.0 — 2026-08-01
+- Removed `_validate_currency`, the deprecated alias for `validate_currency`
 - Added `--timeout N`, and a `timeout` parameter on the three fetch functions
 - Added `--decimals` as an alias for `--decimal`
 - Added `py.typed` — annotations are now visible to type checkers
@@ -24,7 +25,9 @@
 - Fixed: HTTP session is closed on every exit path (`ResourceWarning` under `-W error`)
 - Fixed: gap-fill error says "calendar days"; `resolve_rate()` docstring matches the code
 
-Direct-mode output changes for rates above 10 (JPY, HUF, KRW). Rates below 10 —
+Minor bump, not a patch: currency and date validation both narrowed, duplicate
+currencies collapse, an inverted range raises instead of returning `[]`, and
+direct-mode output changes for rates above 10 (JPY, HUF, KRW). Rates below 10 —
 USD, GBP, CHF and the rest — are byte-identical to 0.2.0.
 
 ## 0.2.0 — 2026-05-01
