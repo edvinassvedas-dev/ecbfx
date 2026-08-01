@@ -847,7 +847,7 @@ class TestPrintTable:
         for line, row in zip(data, TABLE_ROWS):
             assert line.rstrip().endswith(str(row["rate"]))
         # Right alignment means every cell in the column ends at one offset.
-        assert len({len(l.rstrip()) for l in [header, *data]}) == 1
+        assert len({len(text.rstrip()) for text in [header, *data]}) == 1
 
     def test_rule_spans_exactly_the_columns(self, tty):
         header, rule, *_ = _visible_lines(TABLE_ROWS, tty)
@@ -865,7 +865,7 @@ class TestPrintTable:
         wide = [{"date": "2025-01-15", "currency": "KRW",
                  "convention": "EUR/KRW", "rate": 0.00066555740432612}]
         lines = _visible_lines(wide, tty)
-        assert len({len(l) for l in lines}) == 1
+        assert len({len(text) for text in lines}) == 1
         assert lines[-1].rstrip().endswith("0.00066555740432612")
 
 
@@ -1068,7 +1068,7 @@ class TestCLIPairs:
         rc = main(["--pairs", str(f), "--csv"])
         out = capsys.readouterr().out
         assert rc == 0
-        lines = [l for l in out.strip().splitlines() if l]
+        lines = [line for line in out.strip().splitlines() if line]
         assert lines[0].startswith("date")  # header row
         assert len(lines) == 4              # header + 3 data rows
 
@@ -1089,7 +1089,7 @@ class TestCLIPairs:
         rc = main(["--pairs", str(f), "--from", "2025-01-15", "--csv"])
         out = capsys.readouterr().out
         assert rc == 0
-        lines = [l for l in out.strip().splitlines() if l]
+        lines = [line for line in out.strip().splitlines() if line]
         assert len(lines) == 2  # header + 1 row (only Jan 15 passes filter)
 
     @resp_mock.activate
