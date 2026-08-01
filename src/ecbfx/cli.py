@@ -29,15 +29,17 @@ import sys
 from datetime import date
 from typing import List, Optional, Tuple
 
+import requests
+
+from .api import ECBError, fetch_rates, fetch_rates_for_pairs, fetch_latest, validate_currency
+
+
 def _get_version() -> str:
     try:
         from importlib.metadata import version
         return version("ecbfx")
     except Exception:
         return "unknown"
-
-import requests
-from .api import ECBError, fetch_rates, fetch_rates_for_pairs, fetch_latest, validate_currency
 
 # ── Formatting ─────────────────────────────────────────────────────────────────
 
@@ -207,10 +209,10 @@ def _read_pairs(
 
             try:
                 d = date.fromisoformat(raw_date)
-            except ValueError:
+            except ValueError as exc:
                 raise ValueError(
                     f"Line {lineno}: {raw_date!r} is not a valid YYYY-MM-DD date."
-                )
+                ) from exc
 
             try:
                 raw_ccy = validate_currency(raw_ccy)
@@ -240,6 +242,13 @@ def _read_pairs(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ecbfx",
+        # Set explicitly: a trailing DATE is accepted (see _split_trailing_date)
+        # but is consumed by the CCY positional, so argparse cannot infer it.
+        usage=(
+            "%(prog)s [-h] [--latest] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--direct]\n"
+            "             [--no-gap-fill] [--decimal N] [--timeout N] [--quiet] [--csv]\n"
+            "             [--version] [--pairs FILE|- | CCY ...] [DATE]"
+        ),
         description=(
             "Fetch EUR foreign exchange rates from the ECB SDMX API.\n\n"
             "CONVENTION\n"
@@ -291,13 +300,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Return the most recent available rate, regardless of today's date.",
     )
 
-    parser.add_argument(
-        "date",
-        nargs="?",
-        metavar="DATE",
-        default=None,
-        help="Single date YYYY-MM-DD (shorthand for --from DATE --to DATE)",
-    )
+    # There is deliberately no `date` positional. `currencies` uses nargs="*",
+    # which consumes every positional including a trailing date, so a second
+    # positional could never receive a value — args.date was always None, and
+    # the --latest guard that tested it never fired. _split_trailing_date()
+    # recovers the date from the tail of `currencies` instead.
     parser.add_argument(
         "--from", dest="date_from", default=None, metavar="YYYY-MM-DD",
         help="Start of date range (inclusive). Also filters --pairs input.",
@@ -326,6 +333,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of decimal places in the output rate (default: 4).",
     )
     parser.add_argument(
+        "--timeout", dest="timeout", type=int, default=30, metavar="N",
+        help=(
+            "HTTP request timeout in seconds (default: 30). Applies per attempt; "
+            "a failed fetch is retried up to 3 times with backoff."
+        ),
+    )
+    parser.add_argument(
         "--quiet", "-q", action="store_true", default=False,
         help=(
             "Print only the rate value(s), one per line. "
@@ -343,6 +357,27 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _split_trailing_date(currencies: List[str]) -> Tuple[List[str], Optional[str]]:
+    """
+    Split a trailing ISO-date token off the positional arguments.
+
+    `currencies` is declared with nargs="*", so it swallows every positional —
+    `ecbfx USD GBP 2025-01-15` arrives as ["USD", "GBP", "2025-01-15"]. This is
+    the only way to recover the date; a separate `date` positional can never be
+    reached.
+
+    Returns (currencies_without_date, date_token_or_None).
+    """
+    if currencies:
+        try:
+            date.fromisoformat(currencies[-1])
+        except ValueError:
+            pass
+        else:
+            return list(currencies[:-1]), currencies[-1]
+    return list(currencies), None
+
+
 def _resolve_dates(args: argparse.Namespace):
     """
     Resolve the final (start, end) date pair for range mode.
@@ -350,27 +385,13 @@ def _resolve_dates(args: argparse.Namespace):
     Precedence:
       1. --latest flag                   → handled separately in main()
       2. --pairs flag                    → handled separately in main()
-      3. Positional DATE argument        → single date
+      3. Trailing positional DATE        → single date
       4. --from / --to flags             → explicit range
       5. No date arguments               → today (single date)
     """
     today = date.today()
 
-    # Detect if the last "currency" token is actually a date
-    # (handles: ecbfx USD GBP 2025-01-15)
-    currencies = list(args.currencies)
-    positional_date = None
-
-    if args.date:
-        positional_date = args.date
-    elif currencies:
-        last = currencies[-1]
-        try:
-            date.fromisoformat(last)
-            positional_date = last
-            currencies = currencies[:-1]
-        except ValueError:
-            pass
+    currencies, positional_date = _split_trailing_date(list(args.currencies))
 
     if not currencies:
         raise ValueError("At least one currency code is required.")
@@ -416,6 +437,11 @@ def main(argv: List[str] | None = None) -> int:
         print(RED("Error: --decimal must be between 0 and 10."), file=sys.stderr)
         return 2
 
+    if args.timeout <= 0:
+        print(RED("Error: --timeout must be a positive number of seconds."),
+              file=sys.stderr)
+        return 2
+
     # Shared session reuses TCP connections across all fetch calls
     session = requests.Session()
 
@@ -446,6 +472,7 @@ def main(argv: List[str] | None = None) -> int:
                 decimals=args.decimals,
                 gap_fill=not args.no_gap_fill,
                 session=session,
+                timeout=args.timeout,
             )
         except ECBError as exc:
             print(RED(f"Error: {exc}"), file=sys.stderr)
@@ -456,13 +483,16 @@ def main(argv: List[str] | None = None) -> int:
 
     # ── --latest mode ──────────────────────────────────────────────────────────
     if args.latest:
-        currencies = list(args.currencies) if args.currencies else []
-        if not currencies:
-            print(RED("Error: at least one currency code is required with --latest."),
+        # A trailing date is a positional, so it lands in args.currencies —
+        # `ecbfx USD 2025-01-15 --latest` must be rejected as a usage error, not
+        # fail later with "Invalid currency code '2025-01-15'".
+        currencies, trailing_date = _split_trailing_date(list(args.currencies))
+        if args.date_from or args.date_to or trailing_date:
+            print(RED("Error: --latest cannot be combined with date arguments."),
                   file=sys.stderr)
             return 2
-        if args.date_from or args.date_to or args.date:
-            print(RED("Error: --latest cannot be combined with date arguments."),
+        if not currencies:
+            print(RED("Error: at least one currency code is required with --latest."),
                   file=sys.stderr)
             return 2
         if args.no_gap_fill:
@@ -471,7 +501,8 @@ def main(argv: List[str] | None = None) -> int:
             return 2
         try:
             rows = fetch_latest(currencies, direct=args.direct,
-                                decimals=args.decimals, session=session)
+                                decimals=args.decimals, session=session,
+                                timeout=args.timeout)
         except ECBError as exc:
             print(RED(f"Error: {exc}"), file=sys.stderr)
             return 1
@@ -498,6 +529,7 @@ def main(argv: List[str] | None = None) -> int:
             decimals=args.decimals,
             gap_fill=not args.no_gap_fill,
             session=session,
+            timeout=args.timeout,
         )
     except ECBError as exc:
         print(RED(f"Error: {exc}"), file=sys.stderr)

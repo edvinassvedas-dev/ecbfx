@@ -61,12 +61,14 @@ class ECBError(RuntimeError):
 
 # ── Validation ─────────────────────────────────────────────────────────────────
 
-_CCY_RE = re.compile(r"[A-Z]{2,4}")
+_CCY_RE = re.compile(r"[A-Z]{3}")
 
 def validate_currency(currency: str) -> str:
     """
     Normalise and validate a currency code.
-    Accepts 2–4 ASCII letters (covers all ISO 4217 codes).
+    Accepts exactly three ASCII letters — every ISO 4217 code is three letters,
+    and the previous 2–4 range let through `US`, `AB`, `USDD` and `EURR`, none
+    of which the ECB can serve.
     Raises ECBError for anything that would corrupt the ECB URL.
 
     Uses re.fullmatch (not re.match) so a trailing newline such as
@@ -79,7 +81,7 @@ def validate_currency(currency: str) -> str:
     if not _CCY_RE.fullmatch(ccy):
         raise ECBError(
             f"Invalid currency code {currency!r}. "
-            "Expected 2–4 ASCII letters, e.g. USD, GBP, CHF."
+            "Expected a 3-letter ISO 4217 code, e.g. USD, GBP, CHF."
         )
     return ccy
 
@@ -130,12 +132,17 @@ def fetch_ecb_raw(
             content_type = resp.headers.get("Content-Type", "")
             body_start   = resp.text.lstrip()[:15].lower()
             if "html" in content_type.lower() or body_start.startswith(("<html", "<!doctype")):
-                raise ECBError(
-                    f"ECB returned an HTML response instead of CSV for {currency}. "
-                    "The API may be temporarily unavailable."
+                # Retryable. An HTML body with 200 OK is a gateway or maintenance
+                # page, which is transient — so record it and fall through to the
+                # backoff path rather than raising. Raising here (as this used to)
+                # escaped both handlers below, so the message promising the API
+                # "may be temporarily unavailable" was never followed by a retry.
+                last_err = ECBError(
+                    f"ECB returned an HTML response instead of CSV for {currency}"
                 )
-            logger.debug("Fetched %s: %d bytes", currency, len(resp.text))
-            return resp.text
+            else:
+                logger.debug("Fetched %s: %d bytes", currency, len(resp.text))
+                return resp.text
         except requests.exceptions.HTTPError as exc:
             # Do not retry client errors (4xx) — they won't recover on retry.
             if exc.response is not None and exc.response.status_code < 500:
@@ -321,6 +328,7 @@ def fetch_rates(
     decimals: int = 4,
     gap_fill: bool = True,
     session: Optional[requests.Session] = None,
+    timeout: int = 30,
 ) -> List[Dict]:
     """
     Fetch rates for all currencies over [start, end].
@@ -340,12 +348,23 @@ def fetch_rates(
                  unaffected either way.
     gap_fill   : if False, raise ECBError on weekends/holidays instead of
                  substituting the nearest available rate
+    timeout    : HTTP request timeout in seconds, forwarded to fetch_ecb_raw
+                 (default 30)
 
     Returns
     -------
     List of dicts: {date, currency, rate, convention}
     convention is "EUR/CCY" (direct) or "CCY/EUR" (indirect).
+
+    Raises ECBError if start is after end — checked before any HTTP request,
+    because an inverted range otherwise burns a fetch and then returns an empty
+    list, which reads as "no data for this range" rather than "bad arguments".
     """
+    if start > end:
+        raise ECBError(
+            f"Invalid date range: start {start} is after end {end}."
+        )
+
     results = []
 
     for currency in currencies:
@@ -370,7 +389,8 @@ def fetch_rates(
         # The extra days are used only for gap-filling — output still covers
         # exactly start → end.
         ecb_start = start - timedelta(days=MAX_GAP_DAYS)
-        raw_text  = fetch_ecb_raw(currency, ecb_start, end, session=session)
+        raw_text  = fetch_ecb_raw(currency, ecb_start, end,
+                                  timeout=timeout, session=session)
         daily     = parse_ecb_csv(raw_text, currency)
         col_label = f"EUR/{currency}" if direct else f"{currency}/EUR"
 
@@ -400,6 +420,7 @@ def fetch_latest(
     decimals: int = 4,
     lookback_days: int = 14,
     session: Optional[requests.Session] = None,
+    timeout: int = 30,
     _today: Optional[date] = None,
 ) -> List[Dict]:
     """
@@ -420,7 +441,7 @@ def fetch_latest(
     start = today - timedelta(days=lookback_days)
     rows  = fetch_rates(currencies, start, today,
                         direct=direct, decimals=decimals, gap_fill=True,
-                        session=session)
+                        session=session, timeout=timeout)
 
     # For each currency, keep only the row with the maximum date
     latest: Dict[str, Dict] = {}
@@ -454,6 +475,7 @@ def fetch_rates_for_pairs(
     decimals: int = 4,
     gap_fill: bool = True,
     session: Optional[requests.Session] = None,
+    timeout: int = 30,
 ) -> List[Dict]:
     """
     Fetch rates for an arbitrary list of (date, currency) pairs.
@@ -477,11 +499,16 @@ def fetch_rates_for_pairs(
                _apply_convention. decimals=0 disables the extension.
     gap_fill : if False, raise ECBError on weekends/holidays instead of
                substituting the nearest available rate
+    timeout  : HTTP request timeout in seconds, forwarded to fetch_ecb_raw
+               (default 30)
 
     Returns
     -------
     List of dicts: {date, currency, rate, convention}
     Ordered to match the input pairs list.
+
+    There is no start > end guard here, unlike fetch_rates: the window is
+    derived as min(dates) → max(dates), so it cannot be inverted.
     """
     if not pairs:
         return []
@@ -520,7 +547,8 @@ def fetch_rates_for_pairs(
         # prior trading day available even if the earliest requested date
         # falls on a public holiday.
         ecb_start = min(dates) - timedelta(days=MAX_GAP_DAYS)
-        raw_text  = fetch_ecb_raw(currency, ecb_start, max(dates), session=session)
+        raw_text  = fetch_ecb_raw(currency, ecb_start, max(dates),
+                                  timeout=timeout, session=session)
         daily     = parse_ecb_csv(raw_text, currency)
 
         for d in dates:

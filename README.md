@@ -90,6 +90,7 @@ direction explicit for downstream pipelines.
 | `--latest` | off | Most recent available rate, regardless of date |
 | `--quiet` / `-q` | off | Print rate value(s) only — ideal for scripting |
 | `--decimal N` / `--decimals N` | 4 | Decimal places in output rate. With `--direct` it is a floor on *significant* digits, so high-ratio currencies (JPY, HUF, KRW) keep full precision instead of collapsing to `0.0007` |
+| `--timeout N` | 30 | HTTP timeout in seconds, per attempt (3 attempts with backoff) |
 | `--no-gap-fill` | off | Raise an error on weekends/holidays instead of substituting the nearest rate |
 | `--csv` | off | CSV output instead of formatted table |
 | `--pairs FILE\|-` | — | Read `date,currency` pairs from a file or stdin |
@@ -169,7 +170,7 @@ print(validate_currency("  GBP ")) # → "GBP"
 try:
     validate_currency("US$")
 except ECBError as e:
-    print(e)  # Invalid currency code 'US$'. Expected 2–4 ASCII letters.
+    print(e)  # Invalid currency code 'US$'. Expected a 3-letter ISO 4217 code.
 ```
 
 Use `ECBError` in `try/except` blocks when calling any `ecbfx` function

@@ -29,7 +29,7 @@ from ecbfx.api import (
     resolve_rate,
     fetch_rates,
 )
-from ecbfx.cli import _print_table, main
+from ecbfx.cli import _build_parser, _print_table, main
 
 
 # ── Fixtures ───────────────────────────────────────────────────────────────────
@@ -62,6 +62,48 @@ EXR.D.KRW.EUR.SP00.A,D,KRW,EUR,SP00,A,2025-01-13,1500.75
 EXR.D.KRW.EUR.SP00.A,D,KRW,EUR,SP00,A,2025-01-14,1501.90
 EXR.D.KRW.EUR.SP00.A,D,KRW,EUR,SP00,A,2025-01-15,1502.50
 """
+
+
+class _FakeResponse:
+    """
+    Minimal stand-in for requests.Response.
+
+    `responses` mocks at the adapter layer and does not expose the kwargs the
+    caller passed, so it cannot show whether `timeout` actually reached
+    requests. Patching the `get` callable directly is the only way to see them.
+    """
+
+    def __init__(self, text: str, content_type: str = "text/csv"):
+        self.text = text
+        self.status_code = 200
+        self.headers = {"Content-Type": content_type}
+
+    def raise_for_status(self) -> None:
+        return None
+
+
+@pytest.fixture
+def recorded_get(monkeypatch):
+    """
+    Record the kwargs reaching requests.
+
+    Both call paths must be patched: fetch_ecb_raw uses `requests.get` when no
+    session is supplied, but the CLI always builds a `requests.Session()`, so a
+    fixture covering only the module-level function silently records nothing on
+    every CLI test.
+    """
+    calls: list[dict] = []
+
+    def fake_get(url, **kwargs):
+        calls.append({"url": url, **kwargs})
+        return _FakeResponse(SAMPLE_CSV)
+
+    def fake_session_get(self, url, **kwargs):
+        return fake_get(url, **kwargs)
+
+    monkeypatch.setattr("ecbfx.api.requests.get", fake_get)
+    monkeypatch.setattr("requests.Session.get", fake_session_get)
+    return calls
 
 
 @pytest.fixture(autouse=True)
@@ -329,13 +371,31 @@ class TestFetchEcbRaw:
         assert no_sleep == []
 
     @resp_mock.activate
-    def test_raises_on_html_response(self):
-        # ECB occasionally returns an HTML error page instead of CSV
+    def test_raises_on_html_response(self, no_sleep):
+        # ECB occasionally returns an HTML error page instead of CSV. It is
+        # treated as transient, so this only raises once the retries run out.
         resp_mock.add(resp_mock.GET, ECB_URL_USD,
                       body="<html><body>Service Unavailable</body></html>",
                       status=200, content_type="text/html")
         with pytest.raises(ECBError, match="HTML response"):
             fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+        assert len(resp_mock.calls) == RETRIES
+        assert len(no_sleep) == RETRIES - 1
+
+    @resp_mock.activate
+    def test_retries_after_html_response(self, no_sleep):
+        # An HTML body with 200 OK is a transient gateway/maintenance page.
+        # It used to raise inside the try, where neither handler caught it, so
+        # the "temporarily unavailable" message was never followed by a retry.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body="<html><body>Service Unavailable</body></html>",
+                      status=200, content_type="text/html")
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        text = fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+        assert "TIME_PERIOD" in text
+        assert len(resp_mock.calls) == 2
+        assert len(no_sleep) == 1     # backed off once, between the two
 
     @resp_mock.activate
     def test_raises_on_invalid_currency_code(self):
@@ -386,6 +446,17 @@ class TestValidateCurrency:
         for bad in ("US$", "USD/EUR", "1USD", "U S D"):
             with pytest.raises(ECBError, match="Invalid currency code"):
                 validate_currency(bad)
+
+    @pytest.mark.parametrize("bad", ["US", "AB", "USDD", "EURR"])
+    def test_rejects_non_three_letter_codes(self, bad):
+        # The old r"[A-Z]{2,4}" accepted all four. Every ISO 4217 code is
+        # exactly three letters, and none of these can be served by the ECB.
+        with pytest.raises(ECBError, match="Invalid currency code"):
+            validate_currency(bad)
+
+    def test_error_message_states_the_requirement(self):
+        with pytest.raises(ECBError, match="3-letter ISO 4217 code"):
+            validate_currency("USDD")
 
     def test_rejects_trailing_newline(self):
         # re.match with $ anchor silently accepts "USD\n" in Python.
@@ -548,6 +619,23 @@ class TestFetchRates:
                            direct=True, decimals=0)
         assert rows[0]["rate"] == 0.0
 
+    @resp_mock.activate
+    def test_inverted_range_raises_before_any_http(self):
+        # Previously this burned a fetch and returned [] — indistinguishable
+        # from "no data for this range" rather than "you passed bad arguments".
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        with pytest.raises(ECBError, match="start .* is after end"):
+            fetch_rates(["USD"], date(2025, 1, 15), date(2025, 1, 10))
+        assert len(resp_mock.calls) == 0
+
+    @resp_mock.activate
+    def test_equal_start_and_end_is_allowed(self):
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_rates(["USD"], date(2025, 1, 15), date(2025, 1, 15))
+        assert len(rows) == 1
+
     def test_raises_on_invalid_currency(self):
         with pytest.raises(ECBError, match="Invalid currency code"):
             fetch_rates(["US$"], date(2025, 1, 13), date(2025, 1, 15))
@@ -569,6 +657,48 @@ class TestFetchRates:
                       body=gbp_csv,   status=200, content_type="text/csv")
         rows = fetch_rates(["USD", "GBP"], date(2025, 1, 13), date(2025, 1, 15))
         assert {r["currency"] for r in rows} == {"USD", "GBP"}
+
+
+# ── timeout plumbing ───────────────────────────────────────────────────────────
+
+class TestTimeoutPlumbing:
+    """
+    fetch_ecb_raw documented `timeout: int = 30` but no high-level function
+    forwarded it, so it was unreachable from the public API and a hung
+    connection blocked the CLI for ~96s (3 attempts x 30s + backoff).
+    """
+
+    DAY = date(2025, 1, 15)
+
+    def test_fetch_rates_forwards_timeout(self, recorded_get):
+        fetch_rates(["USD"], self.DAY, self.DAY, timeout=7)
+        assert recorded_get[0]["timeout"] == 7
+
+    def test_fetch_rates_defaults_to_30(self, recorded_get):
+        fetch_rates(["USD"], self.DAY, self.DAY)
+        assert recorded_get[0]["timeout"] == 30
+
+    def test_fetch_latest_forwards_timeout(self, recorded_get):
+        fetch_latest(["USD"], _today=self.DAY, lookback_days=5, timeout=11)
+        assert recorded_get[0]["timeout"] == 11
+
+    def test_fetch_rates_for_pairs_forwards_timeout(self, recorded_get):
+        fetch_rates_for_pairs([(self.DAY, "USD")], timeout=13)
+        assert recorded_get[0]["timeout"] == 13
+
+    def test_cli_timeout_flag_reaches_requests(self, recorded_get, capsys):
+        rc = main(["USD", "2025-01-15", "--quiet", "--timeout", "5"])
+        capsys.readouterr()
+        assert rc == 0
+        assert recorded_get[0]["timeout"] == 5
+
+    @pytest.mark.parametrize("bad", ["0", "-1"])
+    def test_cli_rejects_non_positive_timeout(self, bad, capsys):
+        rc = main(["USD", "2025-01-15", "--timeout", bad])
+        assert rc == 2
+        # Match our own guard, not argparse's "unrecognized arguments" — the
+        # looser assertion passed even when the flag did not exist.
+        assert "must be a positive number" in capsys.readouterr().err
 
 
 # ── fetch_latest (mocked HTTP) ─────────────────────────────────────────────────
@@ -937,6 +1067,32 @@ class TestCLI:
                       body=SAMPLE_CSV, status=200, content_type="text/csv")
         rc = main(["USD", "--latest", "--quiet"])
         assert rc != 2   # argparse must accept USD + --latest combination
+
+    def test_latest_with_positional_date_raises(self, capsys):
+        # The broken form. `currencies` uses nargs="*" and swallowed the date,
+        # so the old `or args.date` guard never fired and this exited 1 with
+        # "Invalid currency code '2025-01-15'" instead of 2.
+        rc = main(["USD", "2025-01-15", "--latest"])
+        assert rc == 2
+        assert "cannot be combined with date arguments" in capsys.readouterr().err
+
+    def test_latest_with_date_only_and_no_currency_raises(self, capsys):
+        rc = main(["2025-01-15", "--latest"])
+        assert rc == 2
+        assert "cannot be combined with date arguments" in capsys.readouterr().err
+
+    def test_help_still_documents_the_trailing_date(self, capsys):
+        # The DATE positional is gone from the parser, so usage= carries it.
+        rc = main(["--help"])
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "[DATE]" in out
+        assert "--timeout N" in out
+
+    def test_parser_has_no_dead_date_attribute(self):
+        args = _build_parser().parse_args(["USD", "2025-01-15"])
+        assert not hasattr(args, "date")
+        assert args.currencies == ["USD", "2025-01-15"]
 
     def test_latest_with_date_raises(self, capsys):
         # --latest is incompatible with --from/--to (no fixed date range needed)

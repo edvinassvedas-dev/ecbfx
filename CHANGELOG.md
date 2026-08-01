@@ -1,6 +1,21 @@
 # Changelog
 
 ## 0.2.1 — unreleased
+- Added: `--timeout N` (default 30), and a `timeout` parameter on `fetch_rates()`,
+  `fetch_rates_for_pairs()` and `fetch_latest()`. `fetch_ecb_raw()` documented one
+  but no caller forwarded it, so a hung connection blocked the CLI for ~96s with
+  no way to shorten it
+- Fixed: `ecbfx USD 2025-01-15 --latest` exited 1 with "Invalid currency code
+  '2025-01-15'" instead of 2 with the usage error. The dead `DATE` positional it
+  relied on could never receive a value and has been removed
+- Fixed: an HTML error page from the ECB is now retried rather than failing on the
+  first attempt — the error already claimed the API "may be temporarily
+  unavailable", but no retry followed
+- Fixed: `fetch_rates()` with `start` after `end` returned an empty list after
+  making a pointless HTTP request; it now raises `ECBError` before any request
+- Changed: currency validation now requires exactly three letters. `US`, `AB`,
+  `USDD` and `EURR` were accepted and passed through to the ECB, which cannot
+  serve them
 - Fixed: `--direct` lost most of the rate for high-ratio currencies — `ecbfx KRW
   --direct` reported `0.0007` instead of `0.0006656`, a 5.2% error. `decimals`
   is now a floor on significant digits when inverting, so JPY, HUF and KRW keep
