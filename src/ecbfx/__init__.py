@@ -13,11 +13,9 @@ from .api import (
     resolve_rate,
 )
 
-try:
-    from importlib.metadata import version as _v
-    __version__ = _v("ecbfx")
-except Exception:
-    __version__ = "unknown"
+from .api import package_version
+
+__version__ = package_version()
 
 __all__ = [
     "ECBError",

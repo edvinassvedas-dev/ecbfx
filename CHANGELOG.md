@@ -1,6 +1,8 @@
 # Changelog
 
 ## 0.2.1 — unreleased
+- Added: `py.typed`, so type checkers now use the package's annotations instead
+  of treating it as untyped
 - Fixed: **the CLI did not work at all on Python 3.9.** Its argparse marks a
   `nargs="*"` positional as required unless a default is given, and a required
   argument cannot sit in a mutually exclusive group, so building the parser raised

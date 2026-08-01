@@ -61,14 +61,23 @@ BASE_URL                 = "https://data-api.ecb.europa.eu/service/data"
 # is only ~260 rows, so the trigger is about surprise, not payload size.
 SPARSE_WARNING_THRESHOLD = 365
 
+def package_version() -> str:
+    """
+    Installed version of ecbfx, or "unknown" outside an install.
+
+    Lives here rather than in __init__.py because that module imports this one;
+    reading __version__ from there would be a circular import. cli.py and
+    __init__.py both defer to this, so the lookup exists once.
+    """
+    try:
+        from importlib.metadata import version
+        return version("ecbfx")
+    except Exception:
+        return "unknown"
+
+
 # Identify the client to the ECB — a courtesy that also reduces throttling risk.
-# Resolved here rather than imported from ecbfx/__init__.py, which imports this
-# module: taking __version__ from there would be a circular import.
-try:
-    from importlib.metadata import version as _pkg_version
-    USER_AGENT = f"ecbfx/{_pkg_version('ecbfx')}"
-except Exception:
-    USER_AGENT = "ecbfx/unknown"
+USER_AGENT = f"ecbfx/{package_version()}"
 
 
 class ECBError(RuntimeError):

@@ -55,6 +55,7 @@ Issues     = "https://github.com/edvinassvedas-dev/ecbfx/issues"
 [tool.hatch.build.targets.wheel]
 packages = ["src/ecbfx"]
 
+
 [tool.pytest.ini_options]
 testpaths    = ["tests"]
 addopts      = "-v --tb=short"

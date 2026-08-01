@@ -19,15 +19,9 @@ from typing import List, Optional, Tuple
 
 import requests
 
-from .api import ECBError, fetch_rates, fetch_rates_for_pairs, fetch_latest, validate_currency
+from .api import (ECBError, fetch_latest, fetch_rates, fetch_rates_for_pairs,
+                  package_version, validate_currency)
 
-
-def _get_version() -> str:
-    try:
-        from importlib.metadata import version
-        return version("ecbfx")
-    except Exception:
-        return "unknown"
 
 # ── Formatting ─────────────────────────────────────────────────────────────────
 
@@ -329,7 +323,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output as CSV instead of a formatted table.",
     )
     parser.add_argument(
-        "--version", action="version", version=f"%(prog)s {_get_version()}",
+        "--version", action="version", version=f"%(prog)s {package_version()}",
     )
 
     return parser
