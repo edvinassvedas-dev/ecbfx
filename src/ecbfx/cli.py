@@ -301,7 +301,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--decimal", dest="decimals", type=int, default=4, metavar="N",
+        "--decimal", "--decimals", dest="decimals", type=int, default=4, metavar="N",
         help="Number of decimal places in the output rate (default: 4).",
     )
     parser.add_argument(

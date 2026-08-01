@@ -20,6 +20,10 @@ from typing import Dict, List, Optional, Tuple
 import requests
 
 logger = logging.getLogger(__name__)
+# A library must not configure logging on behalf of its embedder. Without a
+# NullHandler, logger.warning() falls through to logging.lastResort and prints
+# to the stderr of any application that has not set up handlers of its own.
+logger.addHandler(logging.NullHandler())
 
 __all__ = [
     "ECBError",
@@ -39,6 +43,15 @@ BASE_URL                 = "https://data-api.ecb.europa.eu/service/data"
 # the full range is still fetched in one call, but users should be aware
 # of the payload size for very sparse historical data.
 SPARSE_WARNING_THRESHOLD = 365
+
+# Identify the client to the ECB — a courtesy that also reduces throttling risk.
+# Resolved here rather than imported from ecbfx/__init__.py, which imports this
+# module: taking __version__ from there would be a circular import.
+try:
+    from importlib.metadata import version as _pkg_version
+    USER_AGENT = f"ecbfx/{_pkg_version('ecbfx')}"
+except Exception:
+    USER_AGENT = "ecbfx/unknown"
 
 
 class ECBError(RuntimeError):
@@ -106,7 +119,8 @@ def fetch_ecb_raw(
     for attempt in range(1, RETRIES + 1):
         try:
             logger.debug("Fetching %s attempt %d/%d: %s", currency, attempt, RETRIES, url)
-            resp = get(url, timeout=timeout, headers={"Accept": "text/csv"})
+            resp = get(url, timeout=timeout,
+                       headers={"Accept": "text/csv", "User-Agent": USER_AGENT})
             resp.raise_for_status()
             # Guard against the ECB returning an HTML error page instead of CSV.
             # Primary check: Content-Type header. Secondary check: response body
@@ -164,7 +178,15 @@ def parse_ecb_csv(text: str, currency: str) -> Dict[date, float]:
 
     # Normalise header names — ECB occasionally adds whitespace;
     # guard against None values that csv.DictReader can produce for missing fields.
-    rows = [{k.strip(): (v.strip() if v is not None else "") for k, v in row.items()} for row in rows]
+    # The BOM is stripped before whitespace because str.strip() does not remove
+    # U+FEFF: a BOM'd response would otherwise leave the first header as
+    # "\ufeffKEY" and, when TIME_PERIOD is the leading column, fail the
+    # structure check below on a payload that is perfectly valid.
+    rows = [
+        {k.lstrip("\ufeff").strip(): (v.strip() if v is not None else "")
+         for k, v in row.items()}
+        for row in rows
+    ]
 
     if not rows or "TIME_PERIOD" not in rows[0] or "OBS_VALUE" not in rows[0]:
         raise ECBError(
@@ -179,6 +201,12 @@ def parse_ecb_csv(text: str, currency: str) -> Dict[date, float]:
             rate = float(row["OBS_VALUE"])
             if rate > 0:
                 result[d] = rate  # keep full float precision; rounding done at output
+            else:
+                # Mirror the malformed-row branch below — never drop a row silently.
+                logger.warning(
+                    "Skipped non-positive ECB rate (currency=%s, date=%s): %r",
+                    currency, d, rate,
+                )
         except (ValueError, KeyError) as exc:
             logger.warning("Skipped malformed ECB row (currency=%s): %s", currency, exc)
             continue  # skip malformed rows
@@ -369,7 +397,10 @@ def fetch_latest(
     # give callers incomplete data without any indication something went wrong.
     results = []
     for c in currencies:
-        key = c.upper()
+        # Must match how fetch_rates keyed these rows. validate_currency also
+        # strips spaces, so " usd " → "USD"; a plain .upper() would look up
+        # " USD ", miss, and raise the misleading "not supported by ECB" below.
+        key = validate_currency(c)
         if key not in latest:
             raise ECBError(
                 f"No rate data returned for {c!r} within the last {lookback_days} days. "

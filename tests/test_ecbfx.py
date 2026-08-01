@@ -7,10 +7,13 @@ HTTP calls are mocked with the `responses` library — no real network needed.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 import responses as resp_mock
 from datetime import date
 
+from ecbfx import api
 from ecbfx.api import (
     ECBError,
     RETRIES,
@@ -60,6 +63,15 @@ def no_sleep(monkeypatch):
     return waits
 
 
+# ── library hygiene ────────────────────────────────────────────────────────────
+
+def test_library_logger_has_null_handler():
+    # Without this, api.py's warnings fall through to logging.lastResort and
+    # print to the stderr of any embedding application that has not configured
+    # logging itself. A library must not do that.
+    assert any(isinstance(h, logging.NullHandler) for h in api.logger.handlers)
+
+
 # ── parse_ecb_csv ──────────────────────────────────────────────────────────────
 
 class TestParseEcbCsv:
@@ -93,6 +105,30 @@ class TestParseEcbCsv:
         csv_zero = SAMPLE_CSV + "EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-16,0.0\n"
         result = parse_ecb_csv(csv_zero, "USD")
         assert date(2025, 1, 16) not in result
+
+    def test_logs_skipped_non_positive_rate(self, caplog):
+        # The malformed-row branch logs; this one used to drop rows in silence.
+        csv_zero = SAMPLE_CSV + "EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2025-01-16,0.0\n"
+        with caplog.at_level(logging.WARNING, logger="ecbfx.api"):
+            result = parse_ecb_csv(csv_zero, "USD")
+        assert date(2025, 1, 16) not in result
+        assert "non-positive" in caplog.text
+        assert "2025-01-16" in caplog.text
+
+    def test_strips_bom_when_time_period_leads(self):
+        # This is the payload that actually regressed: str.strip() does not
+        # remove U+FEFF, so the first header stayed "\ufeffTIME_PERIOD" and the
+        # structure check rejected a valid response.
+        bom_csv = "\ufeffTIME_PERIOD,OBS_VALUE\n2025-01-15,1.0350\n"
+        result = parse_ecb_csv(bom_csv, "USD")
+        assert result[date(2025, 1, 15)] == pytest.approx(1.0350)
+
+    def test_bom_on_ecb_column_order_still_parses(self):
+        # Guard, not a regression test — this one passed before the fix too,
+        # because the real ECB layout leads with KEY, so the BOM only ever
+        # corrupted a column the parser does not read.
+        result = parse_ecb_csv("\ufeff" + SAMPLE_CSV, "USD")
+        assert len(result) == 4
 
     def test_handles_none_values_without_crash(self):
         # csv.DictReader can produce None for missing trailing fields;
@@ -174,6 +210,19 @@ class TestFetchEcbRaw:
         text = fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
         assert "TIME_PERIOD" in text
         assert "1.0250" in text
+
+    @resp_mock.activate
+    def test_sends_accept_and_user_agent_headers(self):
+        resp_mock.add(
+            resp_mock.GET, ECB_URL_USD,
+            body=SAMPLE_CSV, status=200, content_type="text/csv",
+        )
+        fetch_ecb_raw("USD", date(2025, 1, 13), date(2025, 1, 15))
+        sent = resp_mock.calls[0].request.headers
+        assert sent["Accept"] == "text/csv"
+        # Version may be "unknown" when running from an uninstalled source tree,
+        # so pin the prefix rather than the resolved version.
+        assert sent["User-Agent"].startswith("ecbfx/")
 
     @resp_mock.activate
     def test_upcases_currency_in_url(self):
@@ -437,6 +486,19 @@ class TestFetchRates:
 
 # ── fetch_latest (mocked HTTP) ─────────────────────────────────────────────────
 
+class TestFetchLatest:
+
+    @resp_mock.activate
+    def test_accepts_padded_lowercase_currency(self):
+        # fetch_rates keys its rows through validate_currency, so " usd " lands
+        # under "USD". Looking them up with a plain .upper() searched for
+        # " USD ", missed, and raised a misleading "not supported by ECB".
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rows = fetch_latest([" usd "], _today=date(2025, 1, 15), lookback_days=5)
+        assert len(rows) == 1
+        assert rows[0]["currency"] == "USD"
+
     @resp_mock.activate
     def test_returns_single_row_per_currency(self):
         resp_mock.add(resp_mock.GET, ECB_URL_USD,
@@ -667,6 +729,18 @@ class TestCLI:
         resp_mock.add(resp_mock.GET, ECB_URL_USD,
                       body=SAMPLE_CSV, status=200, content_type="text/csv")
         rc = main(["USD", "2025-01-15", "--quiet", "--decimal", "6"])
+        out = capsys.readouterr().out.strip()
+        assert rc == 0
+        val = float(out)
+        assert val == round(val, 6)
+
+    @resp_mock.activate
+    def test_decimals_alias(self, capsys):
+        # --decimals is not an argparse abbreviation of --decimal (it is longer,
+        # not a prefix), so it needs to be a declared alias.
+        resp_mock.add(resp_mock.GET, ECB_URL_USD,
+                      body=SAMPLE_CSV, status=200, content_type="text/csv")
+        rc = main(["USD", "2025-01-15", "--quiet", "--decimals", "6"])
         out = capsys.readouterr().out.strip()
         assert rc == 0
         val = float(out)
