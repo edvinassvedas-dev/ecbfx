@@ -31,7 +31,7 @@ from ecbfx.api import (
     resolve_rate,
     fetch_rates,
 )
-from ecbfx.cli import _build_parser, _print_table, main
+from ecbfx.cli import _build_parser, _print_table, _read_pairs, main
 
 
 # ── Fixtures ───────────────────────────────────────────────────────────────────
@@ -1515,3 +1515,45 @@ class TestPairsDateFilterParsing:
         rc = main(["--pairs", str(f)])
         assert rc == 2
         assert "not a valid date" in capsys.readouterr().err
+
+
+# ── quoted --pairs input (spreadsheet exports) ────────────────────────────────
+
+class TestQuotedPairsInput:
+    """
+    Excel and most bank exports quote every field. Neither a date nor a
+    three-letter currency code can contain a quote, so a matched pair is always
+    safe to strip.
+    """
+
+    @pytest.mark.parametrize("body", [
+        '"2025-01-15","USD"\n',          # both fields quoted
+        '"2025-01-15",USD\n',            # only the date
+        "'2025-01-15','USD'\n",          # single quotes
+        '"2025-01-15"\t"USD"\n',         # quoted, tab-separated
+    ])
+    def test_quoted_fields_are_accepted(self, body, tmp_path):
+        f = tmp_path / "p.csv"
+        f.write_text(body)
+        assert _read_pairs(str(f)) == [(date(2025, 1, 15), "USD")]
+
+    def test_quoted_header_row_is_skipped(self, tmp_path):
+        # '"date"' is not isalpha(), so before unquoting the header was parsed
+        # as data and failed as a malformed date.
+        f = tmp_path / "p.csv"
+        f.write_text('"date","currency"\n"2025-01-15","USD"\n')
+        assert _read_pairs(str(f)) == [(date(2025, 1, 15), "USD")]
+
+    def test_unquoting_does_not_rescue_a_bad_date(self, tmp_path):
+        f = tmp_path / "p.csv"
+        f.write_text('"2025-13-45","USD"\n')
+        with pytest.raises(ValueError, match="not a valid date"):
+            _read_pairs(str(f))
+
+    def test_unbalanced_quote_is_not_stripped(self, tmp_path):
+        # Only a matched pair is removed; a stray quote stays and fails loudly
+        # rather than being silently reinterpreted.
+        f = tmp_path / "p.csv"
+        f.write_text('"2025-01-15,USD\n')
+        with pytest.raises(ValueError, match="not a valid date"):
+            _read_pairs(str(f))

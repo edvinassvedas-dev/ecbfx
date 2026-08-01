@@ -119,6 +119,24 @@ def _output(rows: List[dict], args: argparse.Namespace) -> None:
 
 # ── Pairs input ────────────────────────────────────────────────────────────────
 
+def _unquote(field: str) -> str:
+    """
+    Trim whitespace and one matched pair of surrounding quotes.
+
+    Spreadsheet and bank exports quote every field by default, and neither a
+    date nor a three-letter currency code can legitimately contain a quote, so
+    removing a matched pair can never alter a valid value.
+
+    This is not CSV quoting: a separator *inside* a quoted field still splits
+    the line. Supporting that would mean parsing properly, which the comma /
+    tab / space heuristic below deliberately does not do.
+    """
+    field = field.strip()
+    if len(field) >= 2 and field[0] == field[-1] and field[0] in "\"'":
+        return field[1:-1].strip()
+    return field
+
+
 def _read_pairs(
     source: str,
     date_from: Optional[date] = None,
@@ -163,7 +181,7 @@ def _read_pairs(
                     f"Line {lineno}: expected 'date,currency', got: {line!r}"
                 )
 
-            raw_date, raw_ccy = parts[0].strip(), parts[1].strip()
+            raw_date, raw_ccy = _unquote(parts[0]), _unquote(parts[1])
 
             # Skip a header row only if the first field is purely alphabetic
             # (e.g. "date", "Date", "DATE"). This correctly accepts:

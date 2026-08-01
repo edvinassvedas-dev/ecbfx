@@ -15,6 +15,14 @@ rates directly from the [ECB SDMX API](https://data-api.ecb.europa.eu).
 pip install ecbfx
 ```
 
+Working on `ecbfx`:
+
+```bash
+git clone https://github.com/edvinassvedas-dev/ecbfx.git
+cd ecbfx && pip install -e ".[dev]"
+pytest
+```
+
 ## CLI usage
 
 ```bash
@@ -71,7 +79,7 @@ direction explicit for downstream pipelines.
 | `--timeout N` | 30 | HTTP timeout in seconds, per attempt (3 attempts with backoff) |
 | `--no-gap-fill` | off | Raise an error on weekends/holidays instead of substituting the nearest rate |
 | `--csv` | off | CSV output instead of formatted table |
-| `--pairs FILE\|-` | — | Read `date,currency` pairs from a file or stdin |
+| `--pairs FILE\|-` | — | Read `date,currency` pairs from a file or stdin. Comma, tab or space separated; surrounding quotes are tolerated, so spreadsheet exports work as-is |
 | `--version` | — | Print the installed version and exit |
 
 ### Weekend and holiday gap-filling

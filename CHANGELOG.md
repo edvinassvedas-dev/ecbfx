@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.2.1 — unreleased
+## 0.2.1 — 2026-08-01
+- Added: `--pairs` now tolerates quoted fields, so a spreadsheet or bank export
+  (`"2025-01-15","USD"`) is read as-is instead of failing as a malformed date.
+  A quoted header row is now skipped correctly too
 - Added: `py.typed`, so type checkers now use the package's annotations instead
   of treating it as untyped
 - Fixed: **the CLI did not work at all on Python 3.9.** Its argparse marks a
